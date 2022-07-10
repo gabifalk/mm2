@@ -7,6 +7,10 @@ Here is a history of user visible changes to Mailman.
 
 2.1.40 (xx-xxx-xxxx)
 
+  i18n
+
+    - The German translation of `Esperanto` is fixed.  (LP: #1966685)
+
   Bug Fixes and other patches
 
     - Test for a valid header following a Unix From_ line in bin/cleanarch
@@ -14,7 +18,8 @@ Here is a history of user visible changes to Mailman.
     - A 500 Internal Server Error when requesting the options page for a
       non-member address on a list with private rosters is avoided.
       (LP: #1961762)
-    - The German translation of Esperanto is fixed.  (LP: #1966685)
+    - A possible list membership leak via the user options CGI is fixed.
+      (LP: #1968443)
 
 2.1.39 (13-Dec-2021)
 
