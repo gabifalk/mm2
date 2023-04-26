@@ -193,6 +193,9 @@ def main():
                    user)
             doc.addError(msgd, tag='')
             user = None
+        # We get here with a non-None user in the case of a non-member with
+        # private rosters.  user should be None in every case.
+        user = None
         loginpage(mlist, doc, user, language)
         print doc.Format()
         return
