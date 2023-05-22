@@ -23,7 +23,7 @@ Here is a history of user visible changes to Mailman.
     - Another possible list membership leak via the user options CGI is fixed.
       (LP: #2015416)
     - Yet another possible list membership leak via the user options CGI is
-      fixed.  (LP:#2017813)
+      fixed.  (LP: #2017813)
 
 2.1.39 (13-Dec-2021)
 

@@ -194,8 +194,8 @@ def main():
             doc.addError(msgd, tag='')
             user = None
         # We get here with a non-None user in the case of a non-member with
-        # private rosters.  user should be None in every case.
-        user = None
+        # private rosters.  This creates a possible membership leak, but we
+        # fix that a different way. See LP: #2017813.
         loginpage(mlist, doc, user, language)
         print doc.Format()
         return
@@ -313,7 +313,7 @@ def main():
                 syslog('mischief',
                        'Login failure with private rosters: %s from %s',
                        user, remote)
-                user = None
+                # Don't clear user here. See LP: #2017813.
             # give an HTTP 401 for authentication failure
             if mlist.private_roster == 0:
                 # Only add error with public rosters lp: #2015416
