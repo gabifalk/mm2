@@ -139,7 +139,7 @@ def process_form(mlist, doc, cgidata, lang):
     # Check reCAPTCHA submission, if enabled
     if mm_cfg.RECAPTCHA_SECRET_KEY:
         request = urllib2.Request(
-            url = 'https://www.google.com/recaptcha/api/siteverify',
+            url = 'https://www.recaptcha.net/recaptcha/api/siteverify',
             data = urllib.urlencode({
                 'secret': mm_cfg.RECAPTCHA_SECRET_KEY,
                 'response': cgidata.getvalue('g-recaptcha-response', ''),

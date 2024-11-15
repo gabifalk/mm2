@@ -267,7 +267,7 @@ def list_listinfo(mlist, lang):
         replacements['<mm-recaptcha-ui>'] = (
             """<tr><td>&nbsp;</td><td>
             <noscript>%s</noscript>
-            <script src="https://www.google.com/recaptcha/api.js?hl=%s">
+            <script src="https://www.recaptcha.net/recaptcha/api.js?hl=%s">
             </script>
             <div class="g-recaptcha" data-sitekey="%s"></div>
             </td></tr>"""

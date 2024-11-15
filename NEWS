@@ -24,6 +24,8 @@ Here is a history of user visible changes to Mailman.
       (LP: #2015416)
     - Yet another possible list membership leak via the user options CGI is
       fixed.  (LP: #2017813)
+    - The Google reCAPTCHA urls have been updated for global useability.
+      (LP: #2047306)
 
 2.1.39 (13-Dec-2021)
 
