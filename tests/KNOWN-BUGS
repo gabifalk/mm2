@@ -318,7 +318,8 @@ cannot be compiled as it declares itself ("'euc_jp' codec can't decode
 bytes").  Expected: the whole file in the declared charset.  Asserted by
 the `expectedFailure` test
 `LanguageTest.test_config_list_header_is_in_the_declared_charset`.
-`mmtest.case.list_config` reads such output with the cookie replaced.
+`mmtest.case.list_config` reads such output without the comment lines that
+do not decode.
 
 ## Admindb view pages say "Database Updated..."
 

@@ -229,11 +229,20 @@ class MailmanTestCase(unittest.TestCase):
             # For a Japanese list config_list declares euc-jp but writes its
             # header comment in UTF-8 (see KNOWN-BUGS, entry
             # 'config_list -o writes a header in another charset than it
-            # declares').  Read the file as bytes: Python 2 keeps the
-            # values of byte string literals as they are.
-            data = re.sub(br'(coding[:=]\s*)[-\w.]+', br'\1latin-1', data,
-                          count=1)
-            code = compile(data, '<config_list %s>' % listname, 'exec')
+            # declares').  Leave out the comment lines that do not decode
+            # in the declared charset, so that the values read as those of
+            # any other list.
+            coding = re.search(br'coding[:=]\s*([-\w.]+)', data).group(1)
+            lines = []
+            for line in data.splitlines(True):
+                if line.startswith(b'#'):
+                    try:
+                        line.decode(coding.decode('ascii'))
+                    except UnicodeDecodeError:
+                        continue
+                lines.append(line)
+            code = compile(b''.join(lines), '<config_list %s>' % listname,
+                           'exec')
         exec(code, ns)
         return dict((k, v) for k, v in ns.items() if not k.startswith('__'))
 
