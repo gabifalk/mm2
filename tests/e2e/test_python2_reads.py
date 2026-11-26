@@ -34,6 +34,7 @@ Skipped without /usr/bin/python2.
 from __future__ import print_function
 
 import email
+import hashlib
 import io
 import json
 import os
@@ -42,9 +43,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from urllib.parse import urlencode
 
 from mmtest import env, oldmailman
 from mmtest import py2reads as rt
+from mmtest.cgirun import Response
 from mmtest.nntpsink import NNTPSink
 from mmtest.smtpsink import SMTPSink
 
@@ -55,7 +58,9 @@ QFILE = re.compile(r'\d{10}\.\d+\+[0-9a-f]{40}')
 
 
 class _Side(object):
-    """Where the actions are played: run(name, *args) runs bin/<name>."""
+    """Where the actions are played: run(name, *args) runs bin/<name>,
+    driver(script, cgienv, stdin) the CGI script through scripts/driver,
+    and qfiles(q) is the directory of the queue q."""
 
     label = None
 
@@ -74,6 +79,65 @@ class _Side(object):
                                   listname] + list(args))),
             'withlist %s %s' % (func, listname))
 
+    def cgi(self, script, path, params=(), method='POST'):
+        """Run a CGI as the web server does for /mailman/<script>/<path>
+        with the form fields params, (name, bytes) pairs; return the
+        Response."""
+        data = urlencode(list(params)).encode('ascii')
+        e = {'GATEWAY_INTERFACE': 'CGI/1.1', 'SERVER_NAME': rt.DOMAIN,
+             'SERVER_PORT': '80', 'HTTP_HOST': rt.DOMAIN,
+             'SCRIPT_NAME': '/mailman/' + script, 'PATH_INFO': '/' + path,
+             'REQUEST_METHOD': method, 'REMOTE_ADDR': '127.0.0.1',
+             'QUERY_STRING': ''}
+        stdin = b''
+        if method == 'POST':
+            stdin = data
+            e['CONTENT_LENGTH'] = str(len(data))
+            e['CONTENT_TYPE'] = 'application/x-www-form-urlencoded'
+        else:
+            e['QUERY_STRING'] = data.decode('ascii')
+        res = Response(self.check(self.driver(script, e, stdin),
+                                  '%s %s' % (script, path)))
+        if res.status != 200:
+            raise AssertionError('%s %s %s answered %s' % (
+                self.label, script, path, res.status))
+        return res
+
+    def config(self, work, listname, settings):
+        """bin/config_list -i of settings, (name, value) pairs."""
+        path = os.path.join(work, '%s-%s.cfg' % (self.label, listname))
+        with open(path, 'wb') as f:
+            f.write(rt.settings_file(listname, settings))
+        self.check(self.run('config_list', '-i', path, listname),
+                   'config_list -i ' + listname)
+
+    def inject(self, work, listname, queue, data):
+        """bin/inject of the message data into queue."""
+        path = os.path.join(work, '%s-inject.eml' % self.label)
+        with open(path, 'wb') as f:
+            f.write(data)
+        # bin/inject wants the queue's directory to exist.
+        os.makedirs(self.qfiles(queue), exist_ok=True)
+        self.check(self.run('inject', '-q', queue, '-l', listname, path),
+                   'inject %s %s' % (queue, listname))
+
+    def qrunner(self, runner, queue):
+        """bin/qrunner -o of one runner, which must handle its queue."""
+        self.check(self.run('qrunner', '-r', runner, '-o'),
+                   'qrunner ' + runner)
+        left = os.listdir(self.qfiles(queue))
+        if left:
+            raise AssertionError('%s %s left %s' % (self.label, runner,
+                                                     left))
+
+    def tokens(self, listname, kind):
+        """{address in lower case: cookie} of the list's pending
+        requests of kind."""
+        out = self.withlist('pending_tokens', listname, lock=False)
+        return dict((a.lower(), c) for k, c, a in
+                    re.findall(r'^(\w) (\w+) (\S+)$', out.decode(), re.M)
+                    if k == kind)
+
 
 class OldSide(_Side):
     label = '2.1.39'
@@ -85,6 +149,14 @@ class OldSide(_Side):
     def run(self, name, *args, **kw):
         kw.setdefault('env', {})['MMTEST_SMTP_PORT'] = str(self.smtp_port)
         return self.old.run(name, *args, **kw)
+
+    def driver(self, script, cgienv, stdin):
+        # OldMailman.run() runs bin/<name>.
+        return self.run(os.path.join(os.pardir, 'scripts', 'driver'),
+                        script, env=dict(cgienv), stdin=stdin)
+
+    def qfiles(self, queue):
+        return self.old.path('qfiles', queue)
 
 
 class PortSide(_Side):
@@ -98,11 +170,48 @@ class PortSide(_Side):
                          'PYTHONPATH': TESTS})
 
     def run(self, name, *args, **kw):
-        p = subprocess.Popen([env.PYTHON, env.bin_path(name)] + list(args),
-                             env=self.env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = p.communicate(kw.get('stdin') or b'')
+        return self._run([env.bin_path(name)] + list(args), self.env,
+                         kw.get('stdin'))
+
+    def driver(self, script, cgienv, stdin):
+        e = dict(self.env)
+        e.update(cgienv)
+        return self._run([env.script_path('driver'), script], e, stdin)
+
+    def qfiles(self, queue):
+        return os.path.join(env.VAR, 'qfiles', queue)
+
+    def _run(self, cmd, e, stdin):
+        p = subprocess.Popen([env.PYTHON] + cmd, env=e,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        out, err = p.communicate(stdin or b'')
         return p.returncode, out, err
+
+
+def subscribe(side, name, addr, fullname, password, digest, lang):
+    """The subscribe form of the list's page, filled in in the list's
+    language."""
+    charset = rt.CHARSET[name]
+    side.cgi('subscribe', name, [
+        ('email', addr.encode('ascii')),
+        ('fullname', rt.form_value(fullname, charset)),
+        ('pw', rt.form_value(password, charset)),
+        ('pw-conf', rt.form_value(password, charset)),
+        ('digest', str(digest).encode('ascii')),
+        ('language', lang.encode('ascii'))])
+
+
+def confirm(side, name, cookie):
+    """The confirmation page of a subscription, submitted as it is."""
+    page = side.cgi('confirm', '%s/%s' % (name, cookie), method='GET')
+    m = re.search(r'charset=["\']?([^\s;"\']+)',
+                  page.header('Content-Type') or '', re.I)
+    charset = m.group(1) if m else 'us-ascii'
+    [form] = [f for f in page.forms() if 'cookie' in f['fields']]
+    side.cgi('confirm', name,
+             [(k, rt.form_value(v, charset)) for k, v in form['pairs']] +
+             [('submit', b'Subscribe')])
 
 
 def play(side, work, nntp_port):
@@ -113,24 +222,57 @@ def play(side, work, nntp_port):
                             rt.LIST_PASSWORD), 'newlist ' + name)
         path = os.path.join(work, '%s-%s.cfg' % (side.label, name))
         with open(path, 'wb') as f:
-            f.write(rt.config_file(name))
+            f.write(rt.config_file(name, rt.EXTRA_SETTINGS.get(name, ())))
         side.check(side.run('config_list', '-i', path, name),
                    'config_list -i ' + name)
-        side.withlist('set_admin_passwords', name)
-        side.withlist('web_subscribe', name)
+        # The passwords page of the admin CGI, typed in the list's
+        # language.
+        charset = rt.CHARSET[name]
+        admin, mod = rt.ADMIN_PASSWORDS[name]
+        side.cgi('admin', name + '/passwords', [
+            ('adminpw', rt.LIST_PASSWORD.encode('ascii')),
+            ('newmodpw', rt.form_value(mod, charset)),
+            ('confirmmodpw', rt.form_value(mod, charset)),
+            ('newpw', rt.form_value(admin, charset)),
+            ('confirmpw', rt.form_value(admin, charset))])
+        # Members who subscribe on the web and confirm (subscribe_policy
+        # 1, the default).
+        for addr, fullname, password, digest, mlang in rt.WEB_MEMBERS[name]:
+            subscribe(side, name, addr, fullname, password, digest, mlang)
+            confirm(side, name, side.tokens(name, 'S')[addr.lower()])
     for name in sorted(rt.LISTS):
         for flag, which in (('-r', 0), ('-d', 1)):
             side.check(side.run('add_members', flag, '-', '-w', 'n', '-a',
                                 'n', name,
                                 stdin=rt.add_members_input(name, which)),
                        'add_members %s %s' % (flag, name))
-    for name in sorted(rt.LISTS):
-        side.withlist('held_subscription', name)
-        side.withlist('pending_subscription', name)
-        side.withlist('bounces', name)
-        side.withlist('hold_post', name)
-    side.withlist('queue_news', 'rtru', str(nntp_port))
-    side.withlist('inject_post', 'rtde', lock=False)
+    for name, lang in sorted(rt.LISTS.items()):
+        # A subscription that waits for the moderator, and one that waits
+        # for its confirmation.
+        side.config(work, name, [('subscribe_policy', 2)])
+        addr, fullname, password = rt.HELD_SUBSCRIPTION[name]
+        subscribe(side, name, addr, fullname, password, 0, lang)
+        side.config(work, name, [('subscribe_policy', 1)])
+        addr, fullname, password = rt.PENDING_SUBSCRIPTION[name]
+        subscribe(side, name, addr, fullname, password, 0, lang)
+        # Bounces.
+        for addr in (rt.BOUNCE_SCORED.get(name), rt.BOUNCE_PROBED.get(name)):
+            if addr:
+                side.inject(work, name, 'bounces', rt.bounce_raw(name, addr))
+        side.qrunner('BounceRunner', 'bounces')
+        # A post of a non-member, held by the incoming runner.
+        side.inject(work, name, 'in',
+                    rt.raw_post(name, **rt.HELD_POSTS[name]))
+        side.qrunner('IncomingRunner', 'in')
+    # A post that the incoming runner also gates to the news queue.
+    side.config(work, 'rtru', [
+        ('nntp_host', '127.0.0.1:%s' % nntp_port),
+        ('linked_newsgroup', rt.NEWSGROUP), ('gateway_to_news', 1),
+        ('news_prefix_subject_too', 0)])
+    side.inject(work, 'rtru', 'in', rt.raw_post('rtru', **rt.QUEUED_NEWS))
+    side.qrunner('IncomingRunner', 'in')
+    # A post of a member put into qfiles/in by bin/inject, left there.
+    side.inject(work, 'rtde', 'in', rt.raw_post('rtde', **rt.INJECTED))
 
 
 def copy_port_data(old):
@@ -215,10 +357,9 @@ def read_back(side, old, smtp, nntp, work, label):
                 path, typ, value = json.loads(line)
                 res['dump'][name + ':' + path] = (typ, value)
     # The probe bounces.
-    out = side.withlist('probe_tokens', 'rtde', lock=False)
-    tokens = re.findall(r'^probe (\w+) (\S+)$', out.decode(), re.M)
-    res['probes'] = [a for t, a in tokens]
-    for token, addr in tokens:
+    tokens = sorted(side.tokens('rtde', 'P').items())
+    res['probes'] = [a for a, t in tokens]
+    for addr, token in tokens:
         path = os.path.join(work, '%s-probe-bounce.eml' % label)
         with open(path, 'wb') as f:
             f.write(('From: MAILER-DAEMON@example.com\n'
@@ -292,21 +433,25 @@ def _mask(text):
 
 def canon_message(data):
     """What a message says, without how it is flattened: its headers
-    decoded (folding and encoded words do not matter), and for each part
-    its type and decoded text; cookies, dates and Mailman's Message-IDs
-    masked.  A tuple of lines."""
+    decoded (folding, encoded words and their order do not matter), and
+    for each part its type and decoded text; cookies, dates and Mailman's
+    Message-IDs masked.  A tuple of lines."""
     import email.header
     msg = email.message_from_bytes(data)
     lines = []
     for part in msg.walk():
         lines.append('-- %s' % part.get_content_type())
+        headers = []
         for name, value in part.items():
             if name.lower() in DATE_HEADERS:
                 value = '<DATE>'
             if name.lower() in ('content-type', 'content-transfer-encoding',
                                 'mime-version'):
                 continue
-            lines.append('%s: %s' % (name, _mask(_header_text(value))))
+            headers.append('%s: %s' % (name, _mask(_header_text(value))))
+        # Accepted: the order of the headers that 2.1.39 added from a dict
+        # (CookHeaders' List-* headers) is the dict's order of Python 2.
+        lines.extend(sorted(headers))
         if part.is_multipart() or part.get_content_type() == \
                 'message/rfc822':
             continue
@@ -322,6 +467,19 @@ def canon_message(data):
                 pass
         lines.append(_mask(text))
     return tuple(lines)
+
+
+def sorted_header_fields(text):
+    """text, a message, with the fields of its header sorted (see
+    canon_message())."""
+    head, sep, body = text.partition('\n\n')
+    fields = []
+    for line in head.split('\n'):
+        if fields and line[:1] in (' ', '\t'):
+            fields[-1] += '\n' + line
+        else:
+            fields.append(line)
+    return '\n'.join(sorted(fields)) + sep + body
 
 
 def _py2_str(value):
@@ -514,7 +672,9 @@ class Python2ReadsTest(unittest.TestCase):
             self.assertEqual(len(port), len(twin), q)
             for t, p in zip(twin, port):
                 if t != p:
-                    self.check_notice(q + '/' + repr(t[:6]), t, p)
+                    self.check_notice('%s/%r' % (q, [
+                        l for l in t if l.startswith(('Subject:', 'To:'))]),
+                        t, p)
 
     # -- the stored values ------------------------------------------------
 
@@ -568,22 +728,25 @@ class Python2ReadsTest(unittest.TestCase):
 
     def found_queue_differences(self, found):
         """Found: the queued messages and their metadata that differ (see
-        check_notice()), and the stripped_subject of the queued news post,
-        a Header in 2.1.39 and its str() in the port."""
+        check_notice()), and the stripped_subject of the post that the
+        incoming runner queued for the archive, the members and the news
+        gateway, a Header in 2.1.39 and its str() in the port."""
         out = {}
         twin, port = self.twin_dump, self.port_dump
-        news = ("rtru:queue/news/rtru@localhost.localdomain|"
+        post = ("rtru@localhost.localdomain|"
                 "u'[\\u0420\\u0443\\u0441] \\u041f\\u0438\\u0441"
                 "\\u044c\\u043c\\u043e \\u0432 \\u043e\\u0447"
                 "\\u0435\\u0440\\u0435\\u0434\\u0438'")
-        p = news + "/metadata/'stripped_subject'"
-        self.assertEqual(twin[p][0], 'Header')
-        self.assertEqual(port[p], ('str', twin[p][1]))
-        out[p] = (twin[p], port[p])
-        for q in found:
-            if q.startswith(p + '/chunk'):
-                self.assertIsNone(port.get(q), q)
-                out[q] = (twin[q], None)
+        news = 'rtru:queue/news/' + post
+        for q in ('archive', 'news', 'out'):
+            p = 'rtru:queue/%s/%s/metadata/%r' % (q, post, 'stripped_subject')
+            self.assertEqual(twin[p][0], 'Header')
+            self.assertEqual(port[p], ('str', twin[p][1]))
+            out[p] = (twin[p], port[p])
+            for k in found:
+                if k.startswith(p + '/chunk'):
+                    self.assertIsNone(port.get(k), k)
+                    out[k] = (twin[k], None)
         for q in found:
             if q.startswith(('rtde:queue/', 'rtru:queue/')) and \
                     q.endswith('/message'):
@@ -627,10 +790,27 @@ class Python2ReadsTest(unittest.TestCase):
         p = 'rtru:member/ivanov@example.ru/password'
         self.assertEqual(self.port_dump[p],
                          ('str', _py2_repr(u'пароль'.encode('utf-8'))))
+        # The passwords typed on the admin page: the SHA-1 of the bytes
+        # the browser sent.
         for name in sorted(rt.LISTS):
-            for attr in ('password', 'mod_password'):
+            for attr, pw in zip(('password', 'mod_password'),
+                                rt.ADMIN_PASSWORDS[name]):
                 p = '%s:list/%s' % (name, attr)
+                sha = hashlib.sha1(rt.form_value(pw, rt.CHARSET[name]))
+                self.assertEqual(self.twin['dump'][p],
+                                 ('str', repr(sha.hexdigest())), p)
                 self.assertEqual(self.port_dump[p], self.twin_dump[p], p)
+
+    def test_bounce_score(self):
+        # The bounce that BounceRunner scored.
+        for name, addr in sorted(rt.BOUNCE_SCORED.items()):
+            p = '%s:member/%s/bounceinfo' % (name, addr)
+            self.assertEqual(self.twin_dump[p][0],
+                             'instance:Mailman.Bouncer._BounceInfo', p)
+            self.assertEqual(self.port_dump[p], self.twin_dump[p], p)
+            score = [v for k, v in self.port_dump.items()
+                     if k.startswith(p + '/') and k.endswith("'score'")]
+            self.assertEqual(score, [('float', '1.0')], p)
 
     # -- what 2.1.39 does with the data -----------------------------------
 
@@ -659,14 +839,15 @@ class Python2ReadsTest(unittest.TestCase):
         self.assertEqual(twin[:i], port[:i])
         self.assertEqual(port[i], '-- text/plain')
         probe = port[i + 1:]
+        verp = 'rtde-bounces+joerg.gross=example.de@localhost.localdomain'
         self.assertEqual(probe[-1], u'From: MAILER-DAEMON@example.com\n'
-                         u'To: rtde-bounces@localhost.localdomain\n'
+                         u'To: %s\n'
                          u'Subject: Undelivered Mail Returned to Sender\n\n'
-                         u'This is the mail system.\n')
+                         u'This is the mail system.\n' % verp)
         self.assertEqual(twin[i + 1:], (
             '-- text/plain', 'From: MAILER-DAEMON@example.com',
-            'To: rtde-bounces@localhost.localdomain',
             'Subject: Undelivered Mail Returned to Sender',
+            'To: ' + verp,
             'This is the mail system.\n'))
         # The member was disabled in both.
         self.assertEqual(self.port['probes'], ['joerg.gross@example.de'])
@@ -678,10 +859,10 @@ class Python2ReadsTest(unittest.TestCase):
         # off).
         twin = sorted(_mask(a.decode('utf-8')) for a in self.twin['news'])
         port = sorted(_mask(a.decode('utf-8')) for a in self.port['news'])
-        twin = [re.sub(r'(?m)^X-Mailman-Approved-At: .*$', '', a)
-                for a in twin]
-        port = [re.sub(r'(?m)^X-Mailman-Approved-At: .*$', '', a)
-                for a in port]
+        twin = [sorted_header_fields(re.sub(
+            r'(?m)^X-Mailman-Approved-At: .*\n', '', a)) for a in twin]
+        port = [sorted_header_fields(re.sub(
+            r'(?m)^X-Mailman-Approved-At: .*\n', '', a)) for a in port]
         self.assertEqual(port, twin)
         queued = [a for a in port if 'news-ru@example.ru' in a]
         self.assertEqual(len(queued), 1)
