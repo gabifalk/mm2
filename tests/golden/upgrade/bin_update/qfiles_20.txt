@@ -41,7 +41,7 @@ Date: <DATE>
 A post that Mailman 2.0 queued.
 
 <----- start object 2 ----->
-{   '_parsemsg': False,
+{   '_parsemsg': True,
     'listname': 'oldlist',
     'received_time': <TIME>,
     'tolist': 1,
@@ -78,7 +78,7 @@ oldlist@localhost.localdomain
 http://localhost.localdomain/mailman/listinfo/oldlist
 
 <----- start object 2 ----->
-{   '_parsemsg': False,
+{   '_parsemsg': True,
     'deliver_until': 1012471200.0,
     'last_recip_count': 1,
     'listname': 'oldlist',
@@ -103,7 +103,7 @@ Date: <DATE>
 A non-member post that Mailman 2.0 held and the owner approved.
 
 <----- start object 2 ----->
-{   '_parsemsg': False,
+{   '_parsemsg': True,
     'approved': 1,
     'listname': 'oldlist',
     'received_time': <TIME>,

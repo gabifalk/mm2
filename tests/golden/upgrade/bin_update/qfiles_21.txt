@@ -51,7 +51,7 @@ List-Subscribe: <http://localhost.localdomain/mailman/listinfo/oldlist>,
 A post that Mailman 2.1.4 queued for delivery.
 
 <----- start object 2 ----->
-{   '_parsemsg': False,
+{   '_parsemsg': True,
     'listname': 'oldlist',
     'original_sender': 'alice@example.com',
     'origsubj': 'Queued by Mailman 2.1.4',
@@ -78,7 +78,7 @@ Precedence: bulk
 Welcome to the Oldlist@localhost.localdomain mailing list!
 
 <----- start object 2 ----->
-{   '_parsemsg': False,
+{   '_parsemsg': True,
     'listname': 'oldlist',
     'nodecorate': 1,
     'received_time': 1075000100.25,
