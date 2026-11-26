@@ -246,7 +246,7 @@ def dump_upgrade_state(mlist):
     lines.extend(sorted(held))
 
     lines.append(u'pending confirmations:')
-    db = mlist._Pending__load()
+    db = mlist._Pending__load()[0]
     pended = []
     for cookie, data in db.items():
         if cookie in ('evictions', 'version'):
@@ -293,17 +293,14 @@ def shift_times(mlist, seconds):
     import os
     import time
     from Mailman.Bouncer import ZEROHOUR_PLUSONEDAY
-    try:
-        import cPickle as pickle
-    except ImportError:
-        import pickle
+    from Mailman import Storage
     delta = float(seconds)
 
     def day(date):
         t = time.mktime(tuple(date)[:3] + (12, 0, 0, 0, 0, -1)) + delta
         return time.localtime(t)[:3]
 
-    db = mlist._Pending__load()
+    db, forms = mlist._Pending__load()
     evictions = db.get('evictions', {})
     for cookie in list(evictions):
         evictions[cookie] += delta
@@ -312,7 +309,7 @@ def shift_times(mlist, seconds):
         tmp = path + '.shift'
         fp = open(tmp, 'wb')
         try:
-            pickle.dump(db, fp, 1)
+            Storage.dump_pending(db, fp, forms)
         finally:
             fp.close()
         os.rename(tmp, path)
@@ -347,7 +344,7 @@ def shift_times(mlist, seconds):
 def pending_cookies(mlist):
     """Print ``<type> <cookie>`` for every pending confirmation of the
     list, sorted."""
-    db = mlist._Pending__load()
+    db = mlist._Pending__load()[0]
     found = ['%s %s' % (data[0], cookie) for cookie, data in db.items()
              if cookie not in ('evictions', 'version')]
     for line in sorted(found):

@@ -2547,3 +2547,318 @@ _NOTHING = object()
 
 def dump_config(config, fp, forms=None):
     fp.write(dumps_config(config, forms))
+
+
+# Pending requests: pending.pck and pending_subscriptions.db
+#
+# Protocol 0: a dict of cookie to record, plus 'evictions' (cookie to
+# expiry time) and 'version'.  A record is a tuple whose first item
+# names its kind:
+#
+#     ('S', UserDesc)               subscription
+#     ('U', address)                unsubscription
+#     ('C', old, new, globally)     change of address
+#     ('H', id)                     held message
+#     ('E', listname, address)      re-enabling a member disabled by bounces
+#     ('P', member, message)        bounce probe
+#
+# and old databases hold empty records ().  Strings are byte strings,
+# except a UserDesc fullname from the web (unicode).  A probe's message
+# is written as its text, which 2.1.39's Bouncer.py also accepts.
+#
+# Mailman 2.0's marshalled pending_subscriptions.db is only read.
+
+__all__ += ['PendingForms', 'dump_pending', 'dumps_pending',
+            'load_pending', 'load_pending_subscriptions', 'loads_pending']
+
+_USERDESC = ('Mailman.UserDesc', 'UserDesc')
+_USERDESC_ASCII = ('address', 'password', 'language', 'invitation')
+_USERDESC_ATTRIBUTES = frozenset(_USERDESC_ASCII + ('fullname', 'digest'))
+_NUMBERS = (bool, int, float)
+_ESCAPE = re.compile('[\udc80-\udcff]')
+
+
+class PendingForms:
+    """The raw records load_pending() read, by cookie: dump_pending()
+    writes a record that is still the same object as it was read.
+    """
+
+    def __init__(self):
+        self.records = {}       # cookie -> (record, raw record)
+
+    def __repr__(self):
+        return '<PendingForms of %d records>' % len(self.records)
+
+
+def _pending_str(raw, where):
+    if type(raw) is bytes:
+        return raw.decode('ascii', 'surrogateescape')
+    if type(raw) is str:
+        return raw
+    raise CorruptDataError('%s where a string was expected (%s)'
+                           % (_short(raw), where))
+
+
+def _userdesc_from_raw(inst, where):
+    from Mailman.UserDesc import UserDesc
+    state = inst.state
+    if type(state) is not dict:
+        raise CorruptDataError('UserDesc with the state %s (%s)'
+                               % (_short(state), where))
+    unknown = sorted(set(state) - _USERDESC_ATTRIBUTES, key=repr)
+    if unknown:
+        raise CorruptDataError('UserDesc with the unknown attributes %s (%s)'
+                               % (', '.join(map(_short, unknown)), where))
+    ud = UserDesc()
+    for name, value in state.items():
+        if name == 'digest':
+            if value is not None and type(value) not in (bool, int):
+                raise CorruptDataError('UserDesc with the digest %s (%s)'
+                                       % (_short(value), where))
+        else:
+            value = _pending_str(value, '%s.%s' % (where, name))
+        setattr(ud, name, value)
+    return ud
+
+
+def _record_from_raw(raw):
+    # Errors never name the cookie: it confirms the request.
+    if type(raw) is not tuple:
+        raise CorruptDataError('a pending record is not a tuple: %s'
+                               % _short(raw))
+    kind = ''
+    if raw and type(raw[0]) in (bytes, str):
+        kind = _pending_str(raw[0], 'kind')
+        if kind not in ('S', 'U', 'C', 'H', 'E', 'P'):
+            kind = _short(kind)
+    out = []
+    for i, x in enumerate(raw):
+        t = type(x)
+        where = 'pending record %s[%d]' % (kind, i)
+        if i == 2 and out[0] == 'P':
+            out.append(message_from_raw(x))
+        elif t is bytes or t is str:
+            out.append(_pending_str(x, where))
+        elif x is None or t in _NUMBERS:
+            out.append(x)
+        elif t is Instance and (x.module, x.name) == _USERDESC:
+            out.append(_userdesc_from_raw(x, where))
+        else:
+            raise CorruptDataError('%s in %s' % (_short(x), where))
+    return tuple(out)
+
+
+def loads_pending(data, forms=None):
+    """Return the pending database in data (a pending.pck).
+
+    Byte strings become str with surrogate escapes, a UserDesc a
+    Mailman.UserDesc.UserDesc and a probe's message a
+    Mailman.Message.Message.  Raises CorruptDataError for anything
+    Mailman never stores there.
+    """
+    raw = loads_pickle(data)
+    if type(raw) is not dict:
+        raise CorruptDataError('pending database %s is not a dict'
+                               % _short(raw))
+    db = {}
+    for key, value in raw.items():
+        if type(key) not in (bytes, str):
+            raise CorruptDataError('pending database with the key %s'
+                                   % _short(key))
+        cookie = _pending_str(key, 'key')
+        if cookie in db:
+            raise CorruptDataError('pending database with keys that read as '
+                                   'the same text')
+        if cookie == 'evictions':
+            if type(value) is not dict:
+                raise CorruptDataError('evictions %s are not a dict'
+                                       % _short(value))
+            evictions = db[cookie] = {}
+            for k, when in value.items():
+                if type(k) not in (bytes, str) or type(when) not in (int,
+                                                                     float):
+                    raise CorruptDataError('eviction %s' % _eviction_fault(
+                        k, when, (bytes, str)))
+                evictions[_pending_str(k, 'evictions')] = when
+            if len(evictions) < len(value):
+                raise CorruptDataError('evictions with keys that read as '
+                                       'the same text')
+        elif cookie == 'version':
+            if type(value) is not int:
+                raise CorruptDataError('pending database version %s'
+                                       % _short(value))
+            db[cookie] = value
+        else:
+            record = db[cookie] = _record_from_raw(value)
+            if forms is not None:
+                forms.records[cookie] = (record, value)
+    return db
+
+
+def load_pending(fp, forms=None):
+    return loads_pending(fp.read(), forms)
+
+
+def _eviction_fault(key, when, key_types):
+    # Without the cookie.
+    if type(key) not in key_types:
+        return 'with the key %s' % _short(key)
+    return 'with the time %s' % _short(when)
+
+
+def _pending_ascii(s, where, secret=False):
+    try:
+        return s.encode('ascii', 'surrogateescape')
+    except UnicodeEncodeError:
+        if secret:
+            what = 'the value'
+        else:
+            what = _short(s)
+        raise ValueError('cannot store %s: %s is not ASCII with surrogate '
+                         'escapes for the other bytes' % (where, what)) \
+            from None
+
+
+def _fullname_to_raw(s, where):
+    # unicode, or the bytes surrogate escapes stand for.
+    escapes = _ESCAPE.search(s) is not None
+    others = _OTHER_SURROGATE.search(s) is not None
+    if not escapes:
+        return Unicode(s) if others else s
+    if not others:
+        try:
+            return s.encode('ascii', 'surrogateescape')
+        except UnicodeEncodeError:
+            pass
+    raise ValueError('cannot store %s: %s mixes text with bytes that did not '
+                     'decode' % (where, _short(s)))
+
+
+def _userdesc_to_raw(ud, where):
+    state = {}
+    for name, value in vars(ud).items():
+        at = '%s.%s' % (where, name)
+        if name not in _USERDESC_ATTRIBUTES:
+            raise TypeError('cannot store the attribute %s of a UserDesc (%s)'
+                            % (name, where))
+        if name == 'digest':
+            if value is not None and type(value) not in (bool, int):
+                raise TypeError('cannot store a %s as %s'
+                                % (type(value).__name__, at))
+        elif type(value) is not str:
+            raise TypeError('cannot store a %s as %s'
+                            % (type(value).__name__, at))
+        elif name == 'fullname':
+            value = _fullname_to_raw(value, at)
+        else:
+            value = _pending_ascii(value, at, secret=name == 'password')
+        state[name] = value
+    return Instance(_USERDESC[0], _USERDESC[1], state)
+
+
+def _record_to_raw(record):
+    from Mailman.Message import Message
+    from Mailman.UserDesc import UserDesc
+    if type(record) is not tuple:
+        raise TypeError('cannot store a %s as a pending record'
+                        % type(record).__name__)
+    out = []
+    for i, x in enumerate(record):
+        t = type(x)
+        at = 'pending record %s[%d]' % (record[0], i)
+        if i == 2 and record[0] == 'P':
+            if not isinstance(x, Message):
+                raise TypeError('cannot store a %s as the message of %s'
+                                % (t.__name__, at))
+            out.append(message_to_raw(x))
+        elif t is str:
+            out.append(_pending_ascii(x, at))
+        elif x is None or t in _NUMBERS:
+            out.append(x)
+        elif t is UserDesc:
+            out.append(_userdesc_to_raw(x, at))
+        else:
+            raise TypeError('cannot store a %s in %s' % (t.__name__, at))
+    return tuple(out)
+
+
+def dumps_pending(db, forms=None):
+    """Return the pending database db (as loads_pending() gives it)
+    pickled at protocol 0.
+
+    Strings are written by the ASCII rule, a fullname as unicode.
+    Raises ValueError for strings that cannot be (the message never
+    shows a password or a cookie) and TypeError for other types.
+    """
+    if type(db) is not dict:
+        raise TypeError('cannot store a %s as a pending database'
+                        % type(db).__name__)
+    raw = {}
+    for cookie, value in db.items():
+        if type(cookie) is not str:
+            raise TypeError('cannot store the key %s in a pending database'
+                            % _short(cookie))
+        key = _pending_ascii(cookie, 'a key of the pending database',
+                             secret=True)
+        if cookie == 'evictions':
+            if type(value) is not dict:
+                raise TypeError('cannot store a %s as the evictions'
+                                % type(value).__name__)
+            evictions = raw[key] = {}
+            for k, when in value.items():
+                if type(k) is not str or type(when) not in (int, float):
+                    raise TypeError('cannot store an eviction %s'
+                                    % _eviction_fault(k, when, (str,)))
+                evictions[_pending_ascii(k, 'an eviction',
+                                         secret=True)] = when
+        elif cookie == 'version':
+            if type(value) is not int:
+                raise TypeError('cannot store a %s as the version'
+                                % type(value).__name__)
+            raw[key] = value
+        else:
+            form = forms.records.get(cookie) if forms is not None else None
+            if form is not None and form[0] is value:
+                raw[key] = _as_read(form[1], {})
+            else:
+                raw[key] = _record_to_raw(value)
+    return dumps_pickle(raw, 0)
+
+
+def dump_pending(db, fp, forms=None):
+    fp.write(dumps_pending(db, forms))
+
+
+def load_pending_subscriptions(fp):
+    """Read Mailman 2.0's pending_subscriptions.db from the binary file
+    fp: a dict of int cookie to (address, password, digest, time) and
+    'lastculltime' to an int, strings as str.
+    """
+    raw = load_marshal(fp)
+    if type(raw) is not dict:
+        raise CorruptDataError('pending subscriptions %s are not a dict'
+                               % _short(raw))
+    db = {}
+    for key, value in raw.items():
+        if type(key) in (bytes, str) and _pending_str(key, 'key') \
+                == 'lastculltime':
+            if type(value) not in (int, float):
+                raise CorruptDataError('lastculltime %s' % _short(value))
+            db['lastculltime'] = value
+            continue
+        if type(key) is not int:
+            raise CorruptDataError('pending subscription with a key of '
+                                   'type %s' % type(key).__name__)
+        if type(value) is not tuple:
+            raise CorruptDataError('pending subscription %s is not a tuple'
+                                   % _short(value))
+        record = []
+        for x in value:
+            if type(x) in (bytes, str):
+                x = _pending_str(x, 'a pending subscription')
+            elif x is not None and type(x) not in _NUMBERS:
+                raise CorruptDataError('%s in a pending subscription'
+                                       % _short(x))
+            record.append(x)
+        db[key] = tuple(record)
+    return db

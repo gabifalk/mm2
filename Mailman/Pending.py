@@ -21,9 +21,9 @@ import os
 import time
 import errno
 import random
-import pickle
 
 from Mailman import mm_cfg
+from Mailman import Storage
 from Mailman import UserDesc
 from Mailman.Utils import sha_new
 
@@ -58,16 +58,15 @@ class Pending:
         # (for instance because someone broke the lock) we simply try again.
         assert self.Locked()
         # Load the database
-        db = self.__load()
-        # Calculate a unique cookie.  Algorithm vetted by the Timbot.  time()
-        # has high resolution on Linux, clock() on Windows.  random gives us
-        # about 45 bits in Python 2.2, 53 bits on Python 2.3.  The time and
-        # clock values basically help obscure the random number generator, as
-        # does the hash calculation.  The integral parts of the time values
-        # are discarded because they're the most predictable bits.
+        db, forms = self.__load()
+        # Calculate a unique cookie.  Algorithm vetted by the Timbot.  random
+        # gives us 53 bits.  The time and the processor time used so far
+        # basically help obscure the random number generator, as does the
+        # hash calculation.  The integral parts of the time values are
+        # discarded because they're the most predictable bits.
         while True:
             now = time.time()
-            x = random.random() + now % 1.0 + time.clock() % 1.0
+            x = random.random() + now % 1.0 + time.process_time() % 1.0
             cookie = sha_new(repr(x)).hexdigest()
             # We'll never get a duplicate, but we'll be anal about checking
             # anyway.
@@ -78,21 +77,25 @@ class Pending:
         db[cookie] = (op,) + content
         evictions = db.setdefault('evictions', {})
         evictions[cookie] = now + lifetime
-        self.__save(db)
+        self.__save(db, forms)
         return cookie
 
     def __load(self):
+        # The database and the form its records were read in (see
+        # Storage.load_pending()).  A file that cannot be read raises
+        # Storage.CorruptDataError.
         try:
-            fp = open(self.__pendfile)
+            fp = open(self.__pendfile, 'rb')
         except IOError as e:
             if e.errno != errno.ENOENT: raise
-            return {'evictions': {}}
+            return {'evictions': {}}, None
         try:
-            return pickle.load(fp)
+            forms = Storage.PendingForms()
+            return Storage.load_pending(fp, forms), forms
         finally:
             fp.close()
 
-    def __save(self, db):
+    def __save(self, db, forms):
         evictions = db['evictions']
         now = time.time()
         for cookie, data in list(db.items()):
@@ -108,12 +111,15 @@ class Pending:
             if cookie not in db:
                 del evictions[cookie]
         db['version'] = mm_cfg.PENDING_FILE_SCHEMA_VERSION
+        # Raises ValueError or TypeError for a record that Mailman 2.1
+        # could not have stored, before anything is written.
+        data = Storage.dumps_pending(db, forms)
         tmpfile = '%s.tmp.%d.%d' % (self.__pendfile, os.getpid(), now)
         omask = os.umask(0o07)
         try:
-            fp = open(tmpfile, 'w')
+            fp = open(tmpfile, 'wb')
             try:
-                pickle.dump(db, fp)
+                fp.write(data)
                 fp.flush()
                 os.fsync(fp.fileno())
             finally:
@@ -128,7 +134,7 @@ class Pending:
         If optional expunge is True (the default), the record is also removed
         from the database.
         """
-        db = self.__load()
+        db, forms = self.__load()
         # If we're not expunging, the database is read-only.
         if not expunge:
             return db.get(cookie)
@@ -141,15 +147,15 @@ class Pending:
         # Do the expunge
         del db[cookie]
         del db['evictions'][cookie]
-        self.__save(db)
+        self.__save(db, forms)
         return content
 
     def pend_repend(self, cookie, data, lifetime=mm_cfg.PENDING_REQUEST_LIFE):
         assert self.Locked()
-        db = self.__load()
+        db, forms = self.__load()
         db[cookie] = data
         db['evictions'][cookie] = time.time() + lifetime
-        self.__save(db)
+        self.__save(db, forms)
 
 
 

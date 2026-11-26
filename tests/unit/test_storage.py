@@ -3078,3 +3078,573 @@ class ConfigPython2Test(UnitTestCase):
                     # place itself (in its own lists of the snapshot).
                     self.assertEqual(
                         set(found[mod]['paths']) - snapshot, set())
+
+
+# =====================================================================
+# Pending requests: load_pending() and dump_pending()
+
+def pending_fixtures():
+    """[(label, data)] for every pending.pck of the fixtures: the old
+    format and those of the snapshots (data/pending.pck of 2.1.3 is the
+    site-wide database of releases before 2.1.5)."""
+    return [(label, data) for label, kind, data in fixture_files()
+            if label.rsplit('/', 1)[-1] == 'pending.pck']
+
+
+def pending_typed(value):
+    """typed() of a pending database or record as the port holds it: a
+    UserDesc by its attributes, a message by its class and text."""
+    t = type(value)
+    if t.__name__ == 'UserDesc':
+        return ('UserDesc', pending_typed(vars(value)))
+    if hasattr(value, 'as_stored_bytes'):
+        return ('Message', t.__name__, value.as_stored_bytes())
+    if t in (list, tuple):
+        return (t.__name__, [pending_typed(x) for x in value])
+    if t is dict:
+        return ('dict', sorted(((pending_typed(k), pending_typed(v))
+                                for k, v in value.items()), key=repr))
+    return typed(value)
+
+
+def userdesc(**attrs):
+    """A UserDesc with exactly the attributes attrs."""
+    from Mailman.UserDesc import UserDesc
+    ud = UserDesc()
+    vars(ud).update(attrs)
+    return ud
+
+
+def raw_userdesc(**state):
+    return Storage.Instance('Mailman.UserDesc', 'UserDesc', state)
+
+
+PROBE = (b'From: MAILER-DAEMON@example.com\n'
+         b'To: rich-bounces@example.com\n'
+         b'Subject: Undelivered Mail Returned to Sender\n\n'
+         b'Gr\xc3\xbc\xc3\x9fe, the probe bounced.\n')
+ANNA = 'Anna M\xfcller'
+C1, C2, C3, C4, C5, C6, C7, C8 = [c * 40 for c in '12345678']
+
+
+def port_records():
+    """{cookie: record} of every kind, as the port's code pends them, and
+    {cookie: raw record} that Python 2 is given for them: the records
+    that 2.1.39 stores, except that the message of a P record is its
+    text."""
+    msg = Storage.message_from_raw(PROBE)
+    records = {
+        C1: ('S', userdesc(address='anna@example.com', fullname=ANNA,
+                           password='secret', digest=1, language='de')),
+        # MailList.InviteNewMember() adds invitation.
+        C2: ('S', userdesc(address='bob@example.com', fullname='',
+                           password='bobpw', digest=0, language='en',
+                           invitation='rich')),
+        C3: ('U', 'carol@example.com'),
+        C4: ('C', 'dave@example.com', 'dave@example.org', 1),
+        C5: ('H', 7),
+        C6: ('E', 'rich', 'grace@example.com'),
+        C7: ('P', 'grace@example.com', msg),
+        C8: (),
+    }
+    raw = {
+        C1: (b'S', raw_userdesc(address=b'anna@example.com', fullname=ANNA,
+                                password=b'secret', digest=1,
+                                language=b'de')),
+        C2: (b'S', raw_userdesc(address=b'bob@example.com', fullname='',
+                                password=b'bobpw', digest=0, language=b'en',
+                                invitation=b'rich')),
+        C3: (b'U', b'carol@example.com'),
+        C4: (b'C', b'dave@example.com', b'dave@example.org', 1),
+        C5: (b'H', 7),
+        C6: (b'E', b'rich', b'grace@example.com'),
+        C7: (b'P', b'grace@example.com', PROBE),
+        C8: (),
+    }
+    return records, raw
+
+
+def pending_db(records, version=2):
+    db = dict(records)
+    db['evictions'] = {c: 1795798875.5 + i
+                       for i, c in enumerate(sorted(records))}
+    db['version'] = version
+    return db
+
+
+def raw_pending(records, version=2):
+    raw = {k.encode('ascii'): v for k, v in records.items()}
+    raw[b'evictions'] = {c.encode('ascii'): 1795798875.5 + i
+                         for i, c in enumerate(sorted(records))}
+    raw[b'version'] = version
+    return raw
+
+
+class PendingLoadTest(StorageTestCase):
+    """load_pending() gives the records of every pending database of the
+    fixtures as the port's values."""
+
+    def load(self, label, forms=None):
+        return Storage.loads_pending(fixture(label), forms)
+
+    def test_every_fixture_loads(self):
+        from Mailman.Message import Message
+        from Mailman.UserDesc import UserDesc
+        fixtures = pending_fixtures()
+        # oldfmt, data/pending.pck of 2.1.3 and three lists of each of
+        # the seven other releases.
+        self.assertEqual(len(fixtures), 23)
+        layouts = {
+            'S': (str, UserDesc), 'U': (str, str), 'C': (str, str, str, int),
+            'H': (str, int), 'E': (str, str, str), 'P': (str, str, Message),
+        }
+        kinds = set()
+        for label, data in fixtures:
+            with self.subTest(label):
+                db = Storage.load_pending(io.BytesIO(data))
+                self.assertIs(type(db['version']), int)
+                for cookie, when in db['evictions'].items():
+                    self.assertRegex(cookie, '^[0-9a-f]{40}$')
+                    self.assertIs(type(when), float)
+                for key, rec in db.items():
+                    self.assertIs(type(key), str)
+                    if key in ('evictions', 'version'):
+                        continue
+                    self.assertRegex(key, '^[0-9a-f]{40}$')
+                    self.assertIs(type(rec), tuple)
+                    kinds.add(rec[:1])
+                    if not rec:
+                        continue
+                    self.assertEqual(len(rec), len(layouts[rec[0]]))
+                    for value, cls in zip(rec, layouts[rec[0]]):
+                        self.assertIsInstance(value, cls)
+                    if rec[0] == 'S':
+                        ud = rec[1]
+                        self.assertEqual(
+                            {k: type(v) for k, v in vars(ud).items()},
+                            {'address': str, 'fullname': str,
+                             'password': str, 'digest': int,
+                             'language': str})
+        self.assertEqual(kinds, {(), ('S',), ('U',), ('C',), ('H',),
+                                 ('E',), ('P',)})
+
+    def test_old_format(self):
+        db = self.load('oldfmt/pending.pck')
+        self.assertEqual(db['version'], 1)
+        self.assertEqual(db['0034dd45cd730f78b7e7ee22ca9f9a64fbef6396'], ())
+        self.assertEqual(
+            pending_typed(db['63281777d895fb2afb06a66f789a8f64dee36786']),
+            pending_typed(('S', userdesc(
+                address='alice@example.com', fullname='Alice Old',
+                password='alicepw', digest=1, language='en'))))
+        self.assertTypedEqual(
+            db['98a22a3238daf513b64b7a7738ffb17fbac3346c'],
+            ('C', 'alice@example.com', 'alice@example.net', 0))
+        self.assertTypedEqual(
+            db['8c58d03096d0169885dcb3da8b65d355c1882b88'],
+            ('E', 'oldlist', 'bob@example.com'))
+        self.assertTypedEqual(
+            db['3a76c55af7849475d2eca44b2fd1dc005c966809'], ('H', 99))
+        self.assertTypedEqual(
+            db['evictions']['98a22a3238daf513b64b7a7738ffb17fbac3346c'],
+            1075259203.0)
+
+    def test_records_of_2139(self):
+        db = self.load('2.1.39/lists/plain/pending.pck')
+        self.assertEqual(db['version'], 2)
+        self.assertEqual(
+            pending_typed(db['76d4f655e305014d373ca3694c2692a18e9e0365']),
+            pending_typed(('S', userdesc(
+                address='victor@example.com', fullname='Victor Pending',
+                password='victor-pw', digest=0, language='en'))))
+        self.assertTypedEqual(db['0f037f50c28e3c3ff8b37c3a76ee77f2b719d31f'],
+                              ('U', 'quentin@example.com'))
+        self.assertTypedEqual(
+            db['d14720fc27a8feafca8bd0e8e024b5599af45e74'],
+            ('C', 'rachel@example.com', 'rachel@example.org', 0))
+        db = self.load('2.1.39/lists/rich/pending.pck')
+        op, member, msg = db['bcc53f1a3cee200e7556baec6313add3b71de821']
+        self.assertEqual((op, member), ('P', 'grace@example.com'))
+        self.assertEqual(type(msg).__name__, 'Message')
+        self.assertEqual(msg.as_stored_bytes(),
+                         py2msg('2.1.39-pending-rich.txt'))
+        self.assertTypedEqual(db['3bb45210dd590417c13aa0e6c8710fff5a306e55'],
+                              ('E', 'rich', 'grace@example.com'))
+        self.assertTypedEqual(db['d41bcae8bae2282fcbbb2f7203f8f2f40cdd329f'],
+                              ('H', 2))
+
+    def test_site_wide_database_of_213(self):
+        db = self.load('2.1.3/data/pending.pck')
+        self.assertEqual(db['version'], 1)
+        self.assertTypedEqual(db['e8420011c4dcc9e2a765ef68b40da40884d9ec00'],
+                              ('E', 'rich', 'ivan@example.com'))
+
+    def test_strings_of_both_python2_types(self):
+        # A fullname is unicode from the web and a byte string from an
+        # email command; the other strings are byte strings, 8-bit bytes
+        # kept as surrogate escapes.
+        raw = raw_pending({
+            C1: (b'S', raw_userdesc(address=b'j@example.com',
+                                    fullname='J\xf6rg', password=b'p\xe4ss',
+                                    digest=True, language=b'de')),
+            C2: (b'S', raw_userdesc(address=b'k@example.com',
+                                    fullname=b'K\xe4the', digest=None)),
+            C3: (b'H', 1, 'text', None, 2.5),
+        })
+        db = Storage.loads_pending(Storage.dumps_pickle(raw, 0))
+        self.assertEqual(pending_typed(db[C1][1]), pending_typed(userdesc(
+            address='j@example.com', fullname='J\xf6rg',
+            password='p\udce4ss', digest=True, language='de')))
+        self.assertEqual(pending_typed(db[C2][1]), pending_typed(userdesc(
+            address='k@example.com', fullname='K\udce4the', digest=None)))
+        self.assertTypedEqual(db[C3], ('H', 1, 'text', None, 2.5))
+
+    def test_message_of_a_probe_read_from_either_form(self):
+        for form in (PROBE, raw_message(
+                '2.1.39/lists/rich/pending.pck'
+                '#bcc53f1a3cee200e7556baec6313add3b71de821')):
+            raw = raw_pending({C1: (b'P', b'grace@example.com', form)})
+            db = Storage.loads_pending(Storage.dumps_pickle(raw, 0))
+            self.assertEqual(db[C1][2].as_stored_bytes(),
+                             Storage.message_from_raw(form).as_stored_bytes())
+
+    def test_mailman_20_pending_subscriptions(self):
+        with open(os.path.join(OLDFMT, 'pending_subscriptions.db'),
+                  'rb') as fp:
+            db = Storage.load_pending_subscriptions(fp)
+        self.assertTypedEqual(db, {
+            123456: ('victor@example.com', 'victorpw', 0, 1012345600),
+            234567: ('alice@example.com', 'alicepw', 1, 1012345660),
+            'lastculltime': 1012345000,
+        })
+
+
+class PendingCorruptTest(StorageTestCase):
+    """What Python 2's Mailman never stores in a pending database raises
+    CorruptDataError."""
+
+    def assertCorrupt(self, raw):
+        data = Storage.dumps_pickle(raw, 0)
+        with self.assertRaises(Storage.CorruptDataError):
+            Storage.loads_pending(data)
+
+    def test_not_a_pickle(self):
+        for data in (b'', b'garbage', fixture(CORRUPT)[:50]):
+            with self.assertRaises(Storage.CorruptDataError):
+                Storage.loads_pending(data)
+
+    def test_values_python2_never_stored(self):
+        ud = raw_userdesc(address=b'a@example.com')
+        bounce = Storage.Instance('Mailman.Bouncer', '_BounceInfo', {})
+        for raw in (
+                [],
+                {1: (b'H', 1)},
+                {b'k': [b'H', 1]},
+                {b'k': (b'H', [1])},
+                {b'k': (b'H', {})},
+                {b'k': (b'H', bounce)},
+                {b'k': (b'S', raw_userdesc(address=b'a', shoesize=42))},
+                {b'k': (b'S', raw_userdesc(address=[b'a']))},
+                {b'k': (b'S', raw_userdesc(digest=b'1'))},
+                {b'k': (b'P', b'a@example.com', 5)},
+                {b'k': (b'P', b'a@example.com', ud)},
+                {b'evictions': []},
+                {b'evictions': {b'k': b'soon'}},
+                {b'evictions': {7: 1.0}},
+                {b'version': b'2'}):
+            with self.subTest(raw=raw):
+                self.assertCorrupt(raw)
+
+    def test_messages_do_not_name_the_cookie(self):
+        # Cookies confirm requests: they must not reach the logs.
+        c = C1.encode('ascii')
+        for raw, where in (
+                ({c: [b'U', b'x']}, 'not a tuple'),
+                ({c: (b'U', [b'x'])}, 'pending record U[1]'),
+                ({c: (b'S', raw_userdesc(shoesize=1))}, 'S[1]'),
+                ({c: (b'S', raw_userdesc(address=[b'a']))},
+                 'S[1].address'),
+                ({c: (b'H', 1), b'evictions': {c: b'soon'}}, 'soon'),
+                ({c: (b'H', 1), C1: (b'H', 2)}, 'same text')):
+            with self.subTest(where=where):
+                data = Storage.dumps_pickle(raw, 0) if C1 not in raw else (
+                    b"(dp0\nS'" + c + b"'\np1\n(S'H'\np2\nI1\ntp3\n"
+                    b"sV" + c + b"\np4\n(S'H'\np5\nI2\ntp6\ns.")
+                with self.assertRaises(Storage.CorruptDataError) as cm:
+                    Storage.loads_pending(data)
+                self.assertIn(where, str(cm.exception))
+                self.assertNotIn(C1, str(cm.exception))
+        for db in ({'evictions': {C1: 'soon'}},
+                   {'evictions': {C1[:-1] + '\xe9': 1.0}},
+                   {C1[:-1] + '\xe9': ('H', 1)}):
+            with self.subTest(db=db):
+                with self.assertRaises((TypeError, ValueError)) as cm:
+                    Storage.dumps_pending(db)
+                self.assertNotIn(C1[:-1], str(cm.exception))
+
+    def test_user_description_without_attributes(self):
+        # ('S', UserDesc) whose state is the list [1]
+        data = (b"(dp0\nS'k'\np1\n(S'S'\np2\n(iMailman.UserDesc\n"
+                b"UserDesc\np3\n(lp4\nI1\nabtp5\ns.")
+        self.assertIs(type(Storage.loads_pickle(data)[b'k'][1].state), list)
+        with self.assertRaises(Storage.CorruptDataError):
+            Storage.loads_pending(data)
+
+    def test_mailman_20_file_python2_never_stored(self):
+        for raw in ([], {1: [b'a', b'b', 0, 1]}, {1: (b'a', [b'b'], 0, 1)},
+                    {b'other': 1}, {1.5: (b'a', b'b', 0, 1)}):
+            with self.subTest(raw=raw):
+                with self.assertRaises(Storage.CorruptDataError):
+                    Storage.load_pending_subscriptions(
+                        io.BytesIO(Storage.dumps_marshal(raw)))
+
+
+class PendingDumpTest(StorageTestCase):
+    """dump_pending() writes what 2.1.39 stores, at protocol 0."""
+
+    def test_rewrite_keeps_the_records_as_they_were_read(self):
+        for label, data in pending_fixtures():
+            with self.subTest(label):
+                forms = Storage.PendingForms()
+                db = Storage.loads_pending(data, forms)
+                out = io.BytesIO()
+                Storage.dump_pending(db, out, forms)
+                self.assertEqual(protocol_of(out.getvalue()), 0)
+                self.assertTypedEqual(Storage.loads_pickle(out.getvalue()),
+                                      Storage.loads_pickle(data))
+
+    def test_save_and_reload(self):
+        for label, data in pending_fixtures():
+            with self.subTest(label):
+                db = Storage.loads_pending(data)
+                out = Storage.dumps_pending(db)
+                self.assertEqual(protocol_of(out), 0)
+                self.assertEqual(pending_typed(Storage.loads_pending(out)),
+                                 pending_typed(db))
+                # Written by the rules: a fullname as unicode, the message
+                # of a probe as its text.
+                raw = Storage.loads_pickle(out)
+                for key, rec in raw.items():
+                    if type(rec) is not tuple:
+                        continue
+                    if rec and rec[0] == b'S':
+                        self.assertIs(type(rec[1].state['fullname']), str)
+                    if rec and rec[0] == b'P':
+                        self.assertIs(type(rec[2]), bytes)
+
+    def test_records_written_as_python2_stores_them(self):
+        records, raw = port_records()
+        out = Storage.dumps_pending(pending_db(records))
+        self.assertTypedEqual(Storage.loads_pickle(out), raw_pending(raw))
+        self.assertEqual(pending_typed(Storage.loads_pending(out)),
+                         pending_typed(pending_db(records)))
+
+    def test_a_changed_record_is_written_by_the_rules(self):
+        data = fixture('oldfmt/pending.pck')
+        alice = '63281777d895fb2afb06a66f789a8f64dee36786'
+        victor = '82b9419422d8dbe5081472c16d8c430a746a1f16'
+        forms = Storage.PendingForms()
+        db = Storage.loads_pending(data, forms)
+        db[alice] = ('S', userdesc(**vars(db[alice][1])))
+        raw = Storage.loads_pickle(Storage.dumps_pending(db, forms))
+        self.assertTypedEqual(raw[alice.encode()][1].state['fullname'],
+                              'Alice Old')
+        self.assertTypedEqual(raw[victor.encode()][1].state['fullname'],
+                              b'Victor Old')
+
+    def test_fullnames(self):
+        for fullname, stored in (
+                ('Jörg', 'Jörg'),
+                ('', ''),
+                # bytes that did not decode: the byte string they were
+                ('K\udce4the', b'K\xe4the'),
+                # lone surrogates of a unicode (Utils.canonstr('&#55357;'))
+                ('x\ud83dy', 'x\ud83dy')):
+            with self.subTest(fullname=fullname):
+                db = pending_db({C1: ('S', userdesc(fullname=fullname))})
+                raw = Storage.loads_pickle(Storage.dumps_pending(db))
+                self.assertTypedEqual(raw[C1.encode()][1].state['fullname'],
+                                      stored)
+                self.assertTypedEqual(
+                    Storage.loads_pending(
+                        Storage.dumps_pending(db))[C1][1].fullname,
+                    fullname)
+
+    def assertRefused(self, exc, db, *words):
+        out = io.BytesIO()
+        with self.assertRaises(exc) as cm:
+            Storage.dump_pending(db, out)
+        for word in words:
+            self.assertIn(word, str(cm.exception))
+        self.assertEqual(out.getvalue(), b'')
+        return str(cm.exception)
+
+    def test_strings_python2_could_not_store(self):
+        # A password typed by a user must be made the bytes Python 2
+        # would have stored before it is pended; the message does not
+        # show it.
+        msg = self.assertRefused(
+            ValueError, pending_db({C1: ('S', userdesc(
+                address='a@example.com', password='p\xe4ssword'))}),
+            'password', 'S[1]')
+        self.assertNotIn('ssword', msg.replace('password', ''))
+        self.assertRefused(ValueError, pending_db({C1: ('U', 'j\xf6rg@x')}),
+                           'U[1]')
+        self.assertRefused(ValueError, pending_db({C1: ('S', userdesc(
+            address='j\xf6rg@example.com'))}), 'address')
+        self.assertRefused(ValueError, pending_db({C1: ('S', userdesc(
+            fullname='J\xf6rg \udce4'))}), 'fullname')
+        self.assertRefused(ValueError, pending_db({'k\xe9': ('H', 1)}))
+
+    def test_types_python2_never_stored(self):
+        for db in (
+                pending_db({C1: ['H', 1]}),
+                pending_db({C1: ('H', b'bytes')}),
+                pending_db({C1: ('H', [1])}),
+                pending_db({C1: ('H', {1})}),
+                pending_db({C1: ('S', userdesc(address=b'a@example.com'))}),
+                pending_db({C1: ('S', userdesc(fullname=b'J\xf6rg'))}),
+                pending_db({C1: ('S', userdesc(digest='1'))}),
+                pending_db({C1: ('S', userdesc(shoesize=42))}),
+                pending_db({C1: ('P', 'a@example.com', PROBE)}),
+                pending_db({C1: ('P', 'a@example.com', 'text')}),
+                pending_db({C1: ('H', Storage.Instance(
+                    'Mailman.UserDesc', 'UserDesc', {}))}),
+                {1: ('H', 1)},
+                {'evictions': {C1: '1.0'}},
+                {'evictions': [C1]},
+                {'version': '2'},
+                [('H', 1)]):
+            with self.subTest(db=db):
+                self.assertRefused(TypeError, db)
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class PendingPython2Test(UnitTestCase):
+    """Python 2.7 loads the port's rewrite of every pending database of
+    the fixtures as it loads the original, and the records the port
+    pends as the values that Mailman 2.1.39 stores for them (the message
+    of a probe as its text), under cPickle and pickle."""
+
+    @classmethod
+    def setUpClass(cls):
+        UnitTestCase.setUpClass()
+        StorageTestCase.setUpClass()
+        cls.dir = tempfile.mkdtemp()
+        try:
+            cls.prepare()
+        except BaseException:
+            shutil.rmtree(cls.dir)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir)
+
+    @classmethod
+    def prepare(cls):
+        pairs = []
+        for i, (label, data) in enumerate(pending_fixtures()):
+            orig = os.path.join(cls.dir, 'orig%d' % i)
+            new = os.path.join(cls.dir, 'new%d' % i)
+            with open(orig, 'wb') as fp:
+                fp.write(data)
+            forms = Storage.PendingForms()
+            db = Storage.loads_pending(data, forms)
+            with open(new, 'wb') as fp:
+                Storage.dump_pending(db, fp, forms)
+            pairs.append((label, orig, new))
+        cls.npairs = len(pairs)
+        records, raw = port_records()
+        written = os.path.join(cls.dir, 'written')
+        with open(written, 'wb') as fp:
+            Storage.dump_pending(pending_db(records), fp)
+        made, expected = cls.make_database()
+        job = {
+            'whitelist': sorted(Storage.WHITELIST),
+            'pairs': pairs,
+            'cases': [('written', py2_source(raw_pending(raw)), 'pickle',
+                       written),
+                      ('list', py2_source(expected), 'pickle', made)],
+        }
+        jobfile = os.path.join(cls.dir, 'job.json')
+        with open(jobfile, 'w') as fp:
+            json.dump(job, fp)
+        helper = os.path.join(cls.dir, 'helper.py')
+        with open(helper, 'w') as fp:
+            fp.write(PY2_HELPER)
+        environ = dict(os.environ)
+        environ.pop('PYTHONPATH', None)
+        proc = subprocess.run([PYTHON2, '-E', '-s', helper, 'compare',
+                               jobfile, cls.dir], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=environ,
+                              cwd=cls.dir, timeout=600)
+        if proc.returncode:
+            raise AssertionError('python2 failed:\n%s'
+                                 % proc.stderr.decode())
+        cls.result = json.loads(proc.stdout.decode())
+
+    @classmethod
+    def make_database(cls):
+        """Pend a record of every kind on a list, as the port's code
+        does; return a copy of its pending.pck and the raw value that
+        2.1.39 stores for the same actions."""
+        from Mailman import MailList, Pending
+        from Mailman.UserDesc import UserDesc
+        env.reset_var()
+        mlist = MailList.MailList()
+        mlist.Create('pend', 'owner@example.com', 'pw')
+        mlist.Save()
+        mlist.Unlock()
+        mlist = MailList.MailList('pend')
+        try:
+            invited = UserDesc('bob@example.com', '', 'bobpw', 0, 'en')
+            # what MailList.InviteNewMember() adds
+            invited.invitation = 'pend'
+            pends = [
+                ((Pending.SUBSCRIPTION,
+                  UserDesc('anna@example.com', ANNA, 'secret', 1, 'de')),
+                 (b'S', raw_userdesc(address=b'anna@example.com',
+                                     fullname=ANNA, password=b'secret',
+                                     digest=1, language=b'de'))),
+                ((Pending.SUBSCRIPTION, invited),
+                 (b'S', raw_userdesc(address=b'bob@example.com',
+                                     fullname='', password=b'bobpw',
+                                     digest=0, language=b'en',
+                                     invitation=b'pend'))),
+                ((Pending.UNSUBSCRIPTION, 'carol@example.com'),
+                 (b'U', b'carol@example.com')),
+                ((Pending.CHANGE_OF_ADDRESS, 'dave@example.com',
+                  'dave@example.org', 1),
+                 (b'C', b'dave@example.com', b'dave@example.org', 1)),
+                ((Pending.HELD_MESSAGE, 7), (b'H', 7)),
+                ((Pending.RE_ENABLE, 'pend', 'grace@example.com'),
+                 (b'E', b'pend', b'grace@example.com')),
+                ((Pending.PROBE_BOUNCE, 'grace@example.com',
+                  Storage.message_from_raw(PROBE)),
+                 (b'P', b'grace@example.com', PROBE)),
+            ]
+            expected = {}
+            for args, raw in pends:
+                expected[mlist.pend_new(*args).encode('ascii')] = raw
+            path = os.path.join(cls.dir, 'made')
+            shutil.copy(os.path.join(mlist.fullpath(), 'pending.pck'), path)
+        finally:
+            mlist.Unlock()
+        with open(path, 'rb') as fp:
+            evictions = Storage.load_pickle(fp)[b'evictions']
+        assert set(evictions) == set(expected), evictions
+        expected[b'evictions'] = evictions
+        expected[b'version'] = 2
+        return path, expected
+
+    def test_rewritten_fixtures_load_equal(self):
+        results = self.result['pairs']
+        self.assertEqual(self.npairs, 23)
+        self.assertEqual(len(results), 2 * self.npairs)
+        self.assertEqual([r for r in results if r[2] != 'same'], [])
+
+    def test_pended_records_load_as_python2_values(self):
+        self.assertEqual(self.result['cases'],
+                         [[label, mod, 'same'] for label in ('written', 'list')
+                          for mod in ('cPickle', 'pickle')])
