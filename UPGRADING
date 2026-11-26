@@ -31,14 +31,136 @@ UPGRADING FROM PREVIOUS VERSIONS
 
 UPGRADING PYTHON
 
-    If you are replacing Python with a newer version in the same location,
-    you don't need to do anything special for Mailman.
+    If you are replacing Python 3 with a newer Python 3 version in the same
+    location, you don't need to do anything special for Mailman.  Moving
+    from Python 2 to Python 3 is an upgrade of its own: see the next
+    section.
 
     If you are installing a Python upgrade to be used by Mailman along side
     an existing Python, you will need to configure Mailman with the
     --with-python option to point to your new Python and you will need to
     check Mailman's crontab and any /etc/init.d/ script and manually fix any
     python commands as needed.
+
+
+UPGRADING FROM 2.1.x ON PYTHON 2 TO 2.1.40 ON PYTHON 3
+
+    Mailman 2.1.40 runs on Python 3.12 to 3.15 only, with dnspython 2.0 or
+    newer installed in that Python; configure stops with an error when
+    either is missing.  The email package and the Japanese and Korean
+    codecs are those of Python, and need no separate installation.  List
+    administrator passwords that Mailman 2.0 stored as crypt() hashes, and
+    that nobody has logged in with since, are checked with the system's
+    crypt(3) library; without one that supports traditional DES crypt()
+    they no longer match, and must be set again with bin/change_pw.
+
+    The data files keep the format that Mailman 2.1.39 writes on Python 2,
+    and lists saved by 2.1.39 are read as they are.  Data of older releases
+    is upgraded by bin/update as before.  To upgrade:
+
+    - Turn off Mailman as described at the top of this file.
+
+    - Convert your Mailman/mm_cfg.py, and any lists/<listname>/extend.py,
+      to Python 3 syntax: print() instead of print statements, 0o755
+      instead of 0755, "except X as e" instead of "except X, e", and so on.
+      "from Defaults import *" keeps working.  HOLD_MESSAGES_AS_PICKLES no
+      longer has any effect: held messages are always stored as text.
+
+    - Run configure with the options you used before, adding
+      --with-python=/path/to/python3 if python3 is not the first Python on
+      your PATH (configure now looks for python3 before python), then
+      "make" and "make install".  The CGI and mail wrappers are compiled
+      with the path of the interpreter, so they must be rebuilt, not
+      copied.  bin/update runs as part of "make install", as for any
+      upgrade; data written by 2.1.39 needs no conversion.
+
+    - Run bin/check_perms -f as root.
+
+    - Reinstall Mailman's crontab (cron/crontab.in), and fix any init
+      script or local script that starts Mailman's programs with a Python
+      2 interpreter.
+
+    - Archives of Mailman 2.1b4 and 2.1b5 whose article pickles hold a list
+      object cannot be read by this version.  If you still have such an
+      archive, run bin/b4b5-archfix of Mailman 2.1.39 on it before
+      upgrading.
+
+    - A config.pck that holds an instance of a class of your own (set up by
+      an extend.py) cannot be read: only Mailman's own classes and those of
+      the email package are accepted.  bin/check_db reports such a list.
+
+    Custom code written for Python 2 (handlers in Mailman/Handlers, a
+    GLOBAL_PIPELINE or a list's pipeline, extend.py, bin/withlist scripts)
+    must be ported.  What changed for it:
+
+    - Text is str.  The list's settings, translations from _() and header
+      values are str.  Bytes that did not decode (raw 8-bit bytes in a
+      header, bytes of stored data that are not valid in the list's
+      charset) are held as surrogate escapes (errors='surrogateescape'),
+      and Mailman writes them out as the bytes they stand for.  Lowercase
+      addresses with Utils.lower_ascii(), not str.lower(), and parse them
+      with Utils.getaddresses() and Utils.parseaddr(), which are lenient as
+      Python 2's were.
+
+    - Messages are Mailman.Message.Message objects with Mailman's policy
+      of the email package.  Parse with Message.message_from_bytes() or
+      Message.message_from_binary_file().  msg.as_string() returns text,
+      msg.as_bytes() the bytes, and bytes(msg) the bytes with the envelope
+      header and mangled From_ lines, which is what str(msg) gave on
+      Python 2.  get_payload(decode=True) returns bytes.  Make text parts
+      with Message.text_part(), set a text payload with
+      Utils.set_text_payload() and make header values with
+      Utils.make_header_text(): Python 3's MIMEText, set_payload() and
+      Header raise for a character the charset cannot hold, where these
+      helpers write '?'.
+
+    - The metadata of a queue entry (msgdata) may only hold str, int,
+      float, bool, None, email.header.Header values, and lists, tuples and
+      dicts of these, since it is stored in the format 2.1.39 reads.
+      Anything else makes the entry impossible to queue, and the message is
+      shunted.
+
+    - A password typed by a user is stored with Utils.stored_password(),
+      which gives the bytes the browser or terminal sent, as Python 2
+      stored them.
+
+    - Data files of your own that Python 2 pickled cannot be read with
+      Python 3's pickle module if they hold 8-bit strings, and what Python
+      3's pickle writes cannot be read by Python 2.  Mailman/Storage.py
+      reads and writes Python 2's pickle and marshal formats.
+
+    Going back to 2.1.39 on Python 2 is possible:
+
+    - Turn off Mailman as described at the top of this file.
+
+    - Write 0x20127f0, the version number of 2.1.39, into
+      data/last_mailman_version (under the var prefix).  Without this,
+      the bin/update that ends "make install" stops with "Downgrade
+      detected" and "make install" fails, although the files are already
+      installed.
+
+    - In the 2.1.39 source tree, run configure with your options and
+      --with-python=/path/to/python2, then "make" and "make install".
+      bin/update then says "No updates are necessary."  While installing,
+      Python 2 reports a SyntaxError for Mailman/Storage.py and
+      Mailman/Cgi/Form.py, modules of 2.1.40 that are left in place;
+      2.1.39 does not use them, and the messages can be ignored.
+
+    - Run bin/check_perms -f, reinstall the crontab of 2.1.39
+      (cron/crontab.in), and convert mm_cfg.py back if you changed it in
+      a way Python 2 cannot read.
+
+    2.1.39 then reads the lists, members, pending requests, held messages,
+    queue entries, archives and cookies that 2.1.40 wrote, and delivers
+    the messages left in the queues.  Note that:
+
+    - The full names of subscriptions requested under 2.1.40 are stored as
+      unicode, as 2.1.39 itself stores names entered on the web.
+
+    - Lines of the log files written by 2.1.40 are in UTF-8.
+
+    - From the year 2038 on, 2.1.39 will refuse authentication cookies and
+      CSRF tokens issued by 2.1.40; users then have to log in again.
 
 
 UPGRADING FROM 2.1.5+ to 2.1.18+
