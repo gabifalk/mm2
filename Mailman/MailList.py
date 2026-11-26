@@ -273,12 +273,16 @@ class MailList(HTMLFormatter, Deliverer, ListAdmin,
                 ccset = i18n.get_translation().charset() or 'us-ascii'
         else:
             ccset = cset
-        if isinstance(self.description, unicode):
-            return self.description.encode(ccset, errors)
-        if mcset == ccset:
-            return self.description
-        return Utils.xml_to_unicode(self.description, mcset).encode(ccset,
-                                                                    errors)
+        # The result is text that ccset can hold: other characters become
+        # character references (or '?' unless errors is
+        # 'xmlcharrefreplace'); surrogate escapes stay as they are.
+        text = Storage.text_as_stored(self.description,
+                                      self.preferred_language)
+        if mcset != ccset:
+            text = Utils.xml_to_unicode(text, mcset)
+        return Utils.encode_text(
+            text, ccset, html=(errors == 'xmlcharrefreplace')).decode(
+                ccset, 'surrogateescape')
 
 
 
@@ -842,10 +846,10 @@ class MailList(HTMLFormatter, Deliverer, ListAdmin,
         """
         if not mm_cfg.REFUSE_SECOND_PENDING:
             return False
-        pends = self._Pending__load()
+        pends, forms = self._Pending__load()
         # Save and reload the db to evict expired pendings.
-        self._Pending__save(pends)
-        pends = self._Pending__load()
+        self._Pending__save(pends, forms)
+        pends, forms = self._Pending__load()
         for k, v in pends.items():
             if k in ('evictions', 'version'):
                 continue

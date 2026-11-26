@@ -1837,7 +1837,7 @@ def _make_boundary(text):
 
 __all__ += ['ASCII', 'CONFIG_SCHEMA', 'ConfigForms', 'DEFAULT_RULE',
             'NAME', 'PREFIX', 'TEXT', 'ConfigRule', 'Unicode',
-            'config_charset',
+            'config_charset', 'text_as_stored',
             'dump_config', 'dumps_config', 'load_config', 'loads_config']
 
 # 2.1.39 nests no deeper than 4; keeps the recursive conversion far from
@@ -1865,6 +1865,39 @@ def config_charset(language):
     if charset == 'us-ascii':
         return 'iso-8859-1'
     return charset
+
+
+def _is_us_ascii(language):
+    # Whether the pages of language are in US-ASCII (for which
+    # config_charset() gives ISO-8859-1).
+    from Mailman import mm_cfg
+    try:
+        return mm_cfg.LC_DESCRIPTIONS[language][1] == 'us-ascii'
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+_LATIN1_ESCAPES = dict((c, 0xdc00 + c) for c in range(0x80, 0x100))
+
+
+def text_as_stored(value, language):
+    """Return TEXT-rule value (a string, or lists and tuples of them) as
+    the bytes 2.1.39 wrote into its pages.
+
+    Only for a US-ASCII language: its ISO-8859-1 characters become the
+    surrogate escapes of their bytes, which encode_text() writes out raw.
+    """
+    if not _is_us_ascii(language):
+        return value
+    return _escape_latin1(value)
+
+
+def _escape_latin1(value):
+    if isinstance(value, str):
+        return value.translate(_LATIN1_ESCAPES)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_escape_latin1(v) for v in value)
+    return value
 
 
 def _has_surrogates(s):
