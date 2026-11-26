@@ -17,7 +17,7 @@ class ModerationBase(MailFlowMixin, MailmanTestCase):
     """Helpers shared by the posting tests."""
 
     def held(self, listname):
-        pat = os.path.join(env.VAR, 'data', 'heldmsg-%s-*.pck' % listname)
+        pat = os.path.join(env.VAR, 'data', 'heldmsg-%s-*.txt' % listname)
         return sorted(glob.glob(pat))
 
     def owner(self, listname='test'):

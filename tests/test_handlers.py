@@ -1062,7 +1062,7 @@ To: yall@dom.ain
         file = os.path.join(self._mlist.fullpath(), 'members.txt')
         addrs = ['aperson@dom.ain', 'bperson@dom.ain',
                  'cperson@dom.ain', 'dperson@dom.ain']
-        fp = io.open(file, 'wb')
+        fp = io.open(file, 'w', encoding='ascii')
         try:
             for addr in addrs:
                 print(addr, file=fp)
@@ -1085,7 +1085,7 @@ To: yall@dom.ain
         file = os.path.join(self._mlist.fullpath(), 'members.txt')
         addrs = ['aperson@dom.ain', 'bperson@dom.ain',
                  'cperson@dom.ain', 'dperson@dom.ain']
-        fp = io.open(file, 'wb')
+        fp = io.open(file, 'w', encoding='ascii')
         try:
             for addr in addrs:
                 print(addr, file=fp)
@@ -1108,7 +1108,7 @@ To: yall@dom.ain
         file = os.path.join(self._mlist.fullpath(), 'members.txt')
         addrs = ['aperson@dom.ain', 'bperson@dom.ain',
                  'cperson@dom.ain', 'dperson@dom.ain']
-        fp = io.open(file, 'wb')
+        fp = io.open(file, 'w', encoding='ascii')
         try:
             for addr in addrs:
                 print(addr, file=fp)
@@ -1262,8 +1262,7 @@ From: aperson@dom.ain
             qfiles[to] = qmsg, qdata
         # BAW: We could be testing many other attributes of either the
         # messages or the metadata files...
-        keys = qfiles.keys()
-        keys.sort()
+        keys = sorted(qfiles)
         eq(keys, ['_xtest-owner@dom.ain', 'aperson@dom.ain'])
         # Get the pending cookie from the message to the sender
         pmsg, pdata = qfiles['aperson@dom.ain']
@@ -1273,7 +1272,7 @@ From: aperson@dom.ain
         # for the heold message.
         data = self._mlist.pend_confirm(cookie)
         eq(data, ('H', 1))
-        heldmsg = os.path.join(mm_cfg.DATA_DIR, 'heldmsg-_xtest-1.pck')
+        heldmsg = os.path.join(mm_cfg.DATA_DIR, 'heldmsg-_xtest-1.txt')
         self.assertTrue(os.path.exists(heldmsg))
         os.unlink(heldmsg)
         holdfiles = [f for f in os.listdir(mm_cfg.DATA_DIR)
@@ -2079,7 +2078,7 @@ class TestToOutgoing(TestBase):
 Subject: About Mailman
 
 It rocks!
-""")
+""", Message.Message)
         msgdata = {'foo': 1, 'bar': 2}
         ToOutgoing.process(self._mlist, msg, msgdata)
         files = self._sb.files()
@@ -2091,7 +2090,7 @@ It rocks!
         eq(data['bar'], 2)
         eq(data['version'], 3)
         eq(data['listname'], '_xtest')
-        eq(data['_parsemsg'], False)
+        eq(data['_parsemsg'], True)
         # Can't test verp. presence/value depend on mm_cfg.py
         #eq(data['verp'], 1)
         # Clock skew makes this unreliable
