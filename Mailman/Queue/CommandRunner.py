@@ -26,9 +26,11 @@
 
 # BAW: get rid of this when we Python 2.2 is a minimum requirement.
 from __future__ import nested_scopes
+from __future__ import annotations
 
 import re
 import sys
+from typing import TYPE_CHECKING, Any, cast
 
 from Mailman import mm_cfg
 from Mailman import Utils
@@ -44,6 +46,9 @@ from email.errors import HeaderParseError
 from email.iterators import typed_subpart_iterator
 from email.mime.message import MIMEMessage
 
+if TYPE_CHECKING:
+    from Mailman.MailList import MailList
+
 NL = '\n'
 # What Python 2 took for whitespace and line breaks in a byte string
 WHITESPACE = ' \t\n\r\x0b\x0c'
@@ -56,7 +61,7 @@ _whitespace_re = re.compile('[%s]+' % WHITESPACE)
 _linebreak_re = re.compile('\r\n|\r|\n')
 
 
-def _splitlines(text):
+def _splitlines(text: str) -> list[str]:
     # Python 2's str.splitlines(): only \r, \n and \r\n end a line
     lines = _linebreak_re.split(text)
     if lines[-1] == '':
@@ -66,20 +71,21 @@ def _splitlines(text):
 
 
 class Results:
-    def __init__(self, mlist, msg, msgdata):
+    def __init__(self, mlist: MailList, msg: Message.Message,
+                 msgdata: dict[str, Any]) -> None:
         self.mlist = mlist
         self.msg = msg
         self.msgdata = msgdata
         # Only set returnaddr if the response is to go to someone other than
         # the address specified in the From: header (e.g. for the password
         # command).
-        self.returnaddr = None
-        self.commands = []
-        self.results = []
-        self.ignored = []
+        self.returnaddr: str | None = None
+        self.commands: list[str] = []
+        self.results: list[str] = []
+        self.ignored: list[str] = []
         self.lineno = 0
         self.subjcmdretried = 0
-        self.respond = True
+        self.respond: int = True
         # Commands are decoded in the charset of the list's language, with
         # the bytes it cannot decode as surrogate escapes; typed passwords
         # are converted from it (see Utils.stored_password()).
@@ -113,7 +119,7 @@ class Results:
         body = part.get_payload(decode=True)
         if (part.get_content_charset(None)):
             # What the list's charset cannot hold becomes '?'.
-            body = str(body, part.get_content_charset(),
+            body = str(body, cast(str, part.get_content_charset()),
                        errors='replace').encode(self.charset,
                                                 errors='replace')
         # text/plain parts better have string payloads
@@ -124,7 +130,7 @@ class Results:
         self.commands.extend(lines[:mm_cfg.DEFAULT_MAIL_COMMANDS_MAX_LINES])
         self.ignored.extend(lines[mm_cfg.DEFAULT_MAIL_COMMANDS_MAX_LINES:])
 
-    def process(self):
+    def process(self) -> int:
         # Now, process each line until we find an error.  The first
         # non-command line found stops processing.
         found = BADCMD
@@ -141,7 +147,8 @@ class Results:
                 break
         return found
 
-    def do_command(self, cmd, args=None):
+    def do_command(self, cmd: str,
+                   args: list[str] | tuple[str, ...] | None = None) -> int:
         if args is None:
             args = ()
         # Try to import a command handler module for this command
@@ -176,7 +183,7 @@ class Results:
                     return self.do_command(cmd, args)
             if self.subjcmdretried < 2 and args:
                 self.subjcmdretried += 1
-                cmd = Utils.lower_ascii(args.pop(0))
+                cmd = Utils.lower_ascii(args.pop(0))  # type: ignore[union-attr]
                 return self.do_command(cmd, args)
             return BADSUBJ
         if handler.process(self, args):
@@ -184,9 +191,9 @@ class Results:
         else:
             return CONTINUE
 
-    def send_response(self):
+    def send_response(self) -> None:
         # Helper
-        def indent(lines):
+        def indent(lines: list[str]) -> list[str]:
             return ['    ' + line for line in lines]
         # Quick exit for some commands which don't need a response
         if not self.respond:
@@ -251,7 +258,8 @@ To obtain instructions, send a message containing just the word "help".
 class CommandRunner(Runner):
     QDIR = mm_cfg.CMDQUEUE_DIR
 
-    def _dispose(self, mlist, msg, msgdata):
+    def _dispose(self, mlist: MailList, msg: Message.Message,
+                 msgdata: dict[str, Any]) -> bool | None:
         # The policy here is similar to the Replybot policy.  If a message has
         # "Precedence: bulk|junk|list" and no "X-Ack: yes" header, we discard
         # it to prevent replybot response storms.
@@ -302,3 +310,4 @@ class CommandRunner(Runner):
                 mlist.Save()
         finally:
             mlist.Unlock()
+        return None

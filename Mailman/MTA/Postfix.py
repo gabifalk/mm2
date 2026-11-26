@@ -18,6 +18,7 @@
 """Creation/deletion hooks for the Postfix MTA."""
 
 from __future__ import print_function
+from __future__ import annotations
 
 import os
 import pwd
@@ -25,6 +26,8 @@ import grp
 import time
 import errno
 from stat import *
+from collections.abc import Callable
+from typing import IO, Any
 
 from Mailman import mm_cfg
 from Mailman import Utils
@@ -42,16 +45,16 @@ VIRTFILE = os.path.join(mm_cfg.DATA_DIR, 'virtual-mailman')
 targetmode = S_IFREG | S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH
 
 
-def _open(filename, mode='r'):
+def _open(filename: str, mode: str = 'r') -> IO[str]:
     # The text files are read and written as their bytes: names that are
     # not UTF-8 are kept as surrogate escapes.
     return open(filename, mode, encoding='utf-8', errors='surrogateescape')
 
 
 
-def _update_maps():
+def _update_maps() -> None:
     # Helper function to fix owner and mode.
-    def fixom(file):
+    def fixom(file: str) -> None:
         # It's not necessary for the non-db file to be S_IROTH, but for
         # simplicity and compatibility with check_perms, we set it.
         stat = os.stat(file)
@@ -92,11 +95,11 @@ def _update_maps():
 
 
 
-def makelock():
+def makelock() -> LockFile.LockFile:
     return LockFile.LockFile(LOCKFILE)
 
 
-def _zapfile(filename):
+def _zapfile(filename: str) -> None:
     # Truncate the file w/o messing with the file permissions, but only if it
     # already exists.
     if os.path.exists(filename):
@@ -104,13 +107,13 @@ def _zapfile(filename):
         fp.close()
 
 
-def clear():
+def clear() -> None:
     _zapfile(ALIASFILE)
     _zapfile(VIRTFILE)
 
 
 
-def _addlist(mlist, fp):
+def _addlist(mlist: MailList | None, fp: IO[str]) -> None:
     # Set up the mailman-loop address
     loopaddr = Utils.ParseEmail(Utils.get_site_email(extra='loop'))[0]
     loopmbox = os.path.join(mm_cfg.DATA_DIR, 'owner-bounces.mbox')
@@ -147,12 +150,12 @@ def _addlist(mlist, fp):
 
 
 
-def _isvirtual(mlist):
+def _isvirtual(mlist: MailList | None) -> bool | None:
     return (mlist and Utils.lower_ascii(mlist.host_name) in
             [Utils.lower_ascii(d)
              for d in mm_cfg.POSTFIX_STYLE_VIRTUAL_DOMAINS])
 
-def _addvirtual(mlist, fp):
+def _addvirtual(mlist: MailList, fp: IO[str]) -> None:
     listname = mlist.internal_name()
     fieldsz = len(listname) + len('-unsubscribe')
     hostname = mlist.host_name
@@ -236,7 +239,7 @@ def _addvirtual(mlist, fp):
 
 
 # Blech.
-def _check_for_virtual_loopaddr(mlist, filename):
+def _check_for_virtual_loopaddr(mlist: MailList, filename: str) -> None:
     loopaddr = Utils.get_site_email(mlist.host_name, extra='loop')
     loopdest = Utils.ParseEmail(loopaddr)[0]
     siteaddr = Utils.get_site_email(mlist.host_name)
@@ -335,7 +338,8 @@ def _check_for_virtual_loopaddr(mlist, filename):
 
 
 
-def _do_create(mlist, textfile, func):
+def _do_create(mlist: MailList | None, textfile: str,
+               func: Callable[[Any, IO[str]], None]) -> None:
     # Crack open the plain text file
     try:
         fp = _open(textfile, 'r+')
@@ -352,10 +356,12 @@ def _do_create(mlist, textfile, func):
         fp.close()
     # Now double check the virtual plain text file
     if func is _addvirtual:
+        assert mlist is not None
         _check_for_virtual_loopaddr(mlist, textfile)
 
 
-def create(mlist, cgi=False, nolock=False, quiet=False):
+def create(mlist: MailList | None, cgi: int = False, nolock: bool = False,
+           quiet: bool = False) -> None:
     # Acquire the global list database lock.  quiet flag is ignored.
     lock = None
     if not nolock:
@@ -376,7 +382,7 @@ def create(mlist, cgi=False, nolock=False, quiet=False):
 
 
 
-def _do_remove(mlist, textfile, virtualp):
+def _do_remove(mlist: MailList, textfile: str, virtualp: bool) -> None:
     listname = mlist.internal_name()
     # Now do our best to filter out the proper stanza from the text file.
     # The text file better exist!
@@ -425,11 +431,11 @@ def _do_remove(mlist, textfile, virtualp):
     # Close up shop, and rotate the files
     finally:
         infp.close()
-        outfp.close()
+        outfp.close()  # type: ignore[union-attr]
     os.rename(textfile+'.tmp', textfile)
 
 
-def remove(mlist, cgi=False):
+def remove(mlist: MailList, cgi: int = False) -> None:
     # Acquire the global list database lock
     lock = makelock()
     lock.lock()
@@ -444,7 +450,7 @@ def remove(mlist, cgi=False):
 
 
 
-def checkperms(state):
+def checkperms(state: Any) -> None:
     for file in ALIASFILE, VIRTFILE:
         if state.VERBOSE:
             print(C_('checking permissions on %(file)s'))
