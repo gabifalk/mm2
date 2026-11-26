@@ -1019,14 +1019,21 @@ def _parse(text):
 
 
 def message_to_raw(msg):
-    """Return the raw form of a message to be stored: its text (bytes).
-
-    This is msg.as_stored_bytes(): From_ lines in the body are not
-    mangled and the envelope header is written when the message has one,
-    so that message_from_raw() and Mailman 2.1 on Python 2, reading it as
-    text, get back the same envelope header, headers and payload.
+    """Return the text (bytes) to store for a message, as
+    as_stored_bytes() makes it, also for a plain email.message.Message.
     """
-    return msg.as_stored_bytes()
+    if hasattr(msg, 'as_stored_bytes'):
+        return msg.as_stored_bytes()
+    import email.message
+    if not isinstance(msg, email.message.Message):
+        raise TypeError('cannot store a %s as a message'
+                        % type(msg).__name__)
+    from Mailman import Message
+    fp = io.StringIO()
+    g = Message.Generator(fp, mangle_from_=False)
+    g.policy = Message.mailman_policy
+    g.flatten(msg, unixfrom=msg.get_unixfrom() is not None)
+    return fp.getvalue().encode('ascii', 'surrogateescape')
 
 
 _MESSAGE_MODULES = frozenset(['Mailman.Message', 'email.Message',

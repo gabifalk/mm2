@@ -1804,6 +1804,29 @@ class MessageFromRawTest(StorageTestCase):
             self.assertEqual(again.get_unixfrom(), msg.get_unixfrom())
             self.assertEqual(again.as_stored_bytes(), data)
 
+    def test_message_of_the_email_package_to_raw(self):
+        # The email package's own messages, parsed or built, are written
+        # as a Mailman message with the same headers and payload is.
+        import email
+        import email.mime.text
+        from Mailman import Message
+        for text in (b'Subject: x\nX-Raw: Gr\xfc\xdfe\n\nFrom me\n',
+                     b'From a@example.org  Wed Nov 25 12:00:00 2026\n'
+                     b'Subject: x\n\nFrom me\n'):
+            plain = email.message_from_bytes(text)
+            mailman = Message.message_from_bytes(text)
+            self.assertEqual(Storage.message_to_raw(plain),
+                             mailman.as_stored_bytes())
+            self.assertEqual(Storage.message_to_raw(plain), text)
+        built = email.mime.text.MIMEText('Gr\xfc\xdfe\n', 'plain',
+                                         'iso-8859-1')
+        built['Subject'] = 'x'
+        data = Storage.message_to_raw(built)
+        self.assertEqual(Storage.message_from_raw(data).get_payload(
+            decode=True), b'Gr\xfc\xdfe\n')
+        self.assertRaises(TypeError, Storage.message_to_raw, 'text')
+        self.assertRaises(TypeError, Storage.dumps_queue_message, object())
+
     def test_hand_made_message(self):
         subject = header_instance([(b'Gr\xfc\xdfe', charset_instance())])
         raw = message_instance(_headers=[(b'Subject', subject),
