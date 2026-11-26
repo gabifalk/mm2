@@ -13,13 +13,14 @@ Requirements
 ------------
 
 - autoconf and make: run.py runs autoreconf -fi, configure, make,
-  make install and, as the installation instructions say,
-  bin/check_perms -f;
+  make doinstall, make update (which runs bin/update) and, as the
+  installation instructions say, bin/check_perms -f;
 - Python 3 to run run.py itself;
-- Python 2.7 with distutils for Mailman (--python, default
-  /usr/bin/python2);
-- the json module and dnspython older than 2.0 for that Python (run.py
-  checks for them, and for distutils, before it builds);
+- Python 3.12 or newer for Mailman (--python, default /usr/bin/python3),
+  with dnspython 2 and the json module (run.py checks for them before it
+  builds);
+- Python 2.7, only for the snapshot tools tests/tools/mkoldinst.py
+  and mkoldfmt.py;
 - the C.UTF-8 locale, for the tests of the command-line tools.
 
 
@@ -75,7 +76,7 @@ the queue runners, the CGI scripts and their children) and writes a
 report per subsystem to $BUILD/coverage-report.txt.  To list the lines
 that were not run:
 
-    python2 tests/tools/covreport.py --prefix $BUILD/inst \
+    python3 tests/tools/covreport.py --prefix $BUILD/inst \
         --coverage-dir $BUILD/coverage --missing
 
 (with --jobs, give --prefix once for each $BUILD/inst-<n>).
@@ -133,8 +134,8 @@ Layout
                     commands, scripts, CGIs and the files it writes
     unit/           in-process tests of Mailman's modules
     golden/         golden files
-    tools/          covreport.py, the coverage report; py3syntax.py and
-                    py2astdiff.py, the syntax checks
+    tools/          covreport.py, the coverage report; py3syntax.py,
+                    the syntax check
     PY3-UNPARSED    the sources that do not parse under Python 3 yet
     KNOWN-BUGS      bugs found by the tests
     testall.py, test_*.py, TestBase.py, EmailBase.py
@@ -162,7 +163,7 @@ REV is a commit of this repository, for instance bfcd71ec for 2.1.5.
 The tool exports it with git archive, patches it just enough to build
 and run under Python 2.7 (the shims, listed in the manifest), installs
 it under --work (default $TMPDIR/mkoldinst) for the Python 2.7 given
-with --python (default /usr/bin/python2, as for run.py), runs the
+with --python (default /usr/bin/python2), runs the
 scenario with the release's own commands and that Python and writes
 the two files.  --keep leaves the
 build and the install in --work, and its log is NAME.log there.
@@ -234,21 +235,9 @@ passes the caller's __future__ flags on to the file given with -i.
 The tool also takes --list-sources (print the sources, one per line) and
 --verbose (print every source that does not parse, with its error).
 
-To see what a change did to code that no test runs, compare the Python 2
-syntax trees of the sources with those of a revision:
+The selftests of the check run with
 
-    python2 tests/tools/py2astdiff.py HEAD
-
-prints the sources whose tree differs between HEAD and the working tree,
-so a rewrite that must not change the meaning (<> to !=, for instance)
-prints nothing.  A source that was deleted or renamed is printed too, and
-so is a file whose first line stops matching the shebang rule: such a
-file drops out of the syntax check, and only this command reports it.
-With --strings it compares the string literals instead and prints the
-sources where one of them changed, which catches a rewrite that landed
-inside a string or a docstring.  Its selftest is
-
-    python3 tests/run.py --suite selftest --python python3 -k py3syntax
+    python3 tests/run.py --suite selftest -k py3syntax
 
 
 Failing list
@@ -266,9 +255,9 @@ string with the id of a test, and is one of
     setUpClass (unit.test_utils.WebsafeTest)
         a class whose setUpClass fails (the id of the error unittest
         reports);
-    build:check_perms, build:mmsitepass, build:newlist
-        a build step of run.py.  configure, make and install are never
-        tolerated.
+    build:update, build:check_perms, build:mmsitepass, build:newlist
+        a build step of run.py.  configure, make and install (make
+        doinstall) are never tolerated.
 
 The rule: a listed test that fails or errors is an expected failure, a
 test that is not listed must pass, and a listed test that passes is an
