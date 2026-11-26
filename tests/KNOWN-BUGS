@@ -31,8 +31,10 @@ with non-ASCII bytes this raises `UnicodeDecodeError`, which the
 surrounding `except (AttributeError, UnicodeError)` swallows, and the
 footer shows the member's address instead of the name (the `To:` header,
 built in `SMTPDirect`, does show the name).  Expected: the name, as it is
-in the `To:` header.  Asserted by the `expectedFailure` test
-`PersonalizedDeliveryTest.test_user_name_nonascii_in_footer`.
+in the `To:` header.  The port does not have this bug: the name is
+text, which encodes in the charset, and the test
+`PersonalizedDeliveryTest.test_user_name_nonascii_in_footer` asserts the
+name in the footer.
 
 ## SpamDetect crashes on an invalid first header_filter_rules pattern
 

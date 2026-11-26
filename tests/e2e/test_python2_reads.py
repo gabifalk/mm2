@@ -392,22 +392,6 @@ ACCEPTED = {
     },
 }
 
-# Found: the port stores or sends something else than 2.1.39 would
-# have.  Kept here with their exact values until they are resolved.
-#
-# bin/add_members keeps the names it reads as text (unicode in
-# config.pck), 2.1.39 as the bytes it read (a str: UTF-8 here, also for
-# the Latin-1 list).
-CLI_NAMES = {
-    'carol@example.de': (b'Carol M\xc3\xbcller', u'Carol Müller'),
-    'joerg.gross@example.de': (b'J\xc3\xb6rg Gro\xc3\x9f', u'Jörg Groß'),
-    'smirnov@example.ru': (u'Сергей Смирнов'.encode('utf-8'),
-                           u'Сергей Смирнов'),
-    'kuznetsova@example.ru': (u'Ольга Кузнецова'.encode('utf-8'),
-                              u'Ольга Кузнецова'),
-}
-
-
 def _py2_repr(value):
     """repr() in Python 2 of a str (bytes) or unicode (str)."""
     if isinstance(value, bytes):
@@ -424,17 +408,6 @@ def _py2_repr(value):
         else:
             out.append('\\u%04x' % o)
     return "u'%s'" % ''.join(out)
-
-
-def found_name_differences():
-    out = {}
-    for addr, (old, new) in CLI_NAMES.items():
-        listname = 'rtde' if addr.endswith('.de') else 'rtru'
-        for path in ("%s:file:config.pck/0/'usernames'/'%s'" % (listname,
-                                                                addr),
-                     '%s:member/%s/name' % (listname, addr)):
-            out[path] = (('str', _py2_repr(old)), ('unicode', _py2_repr(new)))
-    return out
 
 
 @unittest.skipUnless(oldmailman.available(),
@@ -527,20 +500,12 @@ class Python2ReadsTest(unittest.TestCase):
     def test_list_members(self):
         # 2.1.39 prints a name it cannot encode for the locale with a
         # question mark per byte of a str and per character of a
-        # unicode: the names bin/add_members stored (CLI_NAMES) show
-        # the difference of their types.
+        # unicode.
         for key in ('list_members', 'members_after'):
             for name in sorted(rt.LISTS):
                 twin = self.twin[key][name].decode('ascii').splitlines()
                 port = self.port[key][name].decode('ascii').splitlines()
-                expected = []
-                for line in twin:
-                    addr = line.split('<')[-1].rstrip('>')
-                    if addr in CLI_NAMES:
-                        line = '%s <%s>' % (re.sub(
-                            r'[^\x00-\x7f]', '?', CLI_NAMES[addr][1]), addr)
-                    expected.append(line)
-                self.assertEqual(port, expected, '%s %s' % (key, name))
+                self.assertEqual(port, twin, '%s %s' % (key, name))
 
     def test_show_qfiles(self):
         for q in QUEUES:
@@ -558,7 +523,6 @@ class Python2ReadsTest(unittest.TestCase):
         expected = {}
         for paths in ACCEPTED.values():
             expected.update(paths)
-        expected.update(found_name_differences())
         expected.update(self.expected_queue_differences(found))
         expected.update(self.expected_record_differences(found))
         self.assert_differences(found, expected)

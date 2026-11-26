@@ -2267,6 +2267,8 @@ def _decode(raw, rule, ctx, memo, depth):
 
 def _encode(value, rule, ctx, memo, depth, where):
     t = type(value)
+    if t is ByteString:
+        return _encode_text(value, ctx.charset)
     if t is str:
         key = (id(value), rule)
         seen = ctx.encoded.get(key)
@@ -3480,11 +3482,12 @@ _UNICODE_FIRST = frozenset(['author', 'subject'])
 
 
 class ByteString(str):
-    """A str to be written as a Python 2 str (bytes in the list's
-    charset) where the rules of dumps_archive_index() would write the
-    first item of a key as unicode: pipermail's author and subject keys
-    when the article has no decoded header (fixAuthor() of an empty
-    author, for one), which 2.1.39 stores as byte strings.
+    """A str to be written as a Python 2 byte string in the list's charset
+    where the rules would write unicode.
+
+    For author/subject index keys of articles without a decoded header,
+    and for config values Python 2 code kept as bytes (names stored by
+    bin/add_members and bin/sync_members).
     """
 
     __slots__ = ()
@@ -3792,7 +3795,8 @@ def dumps_archive_index(data, charset, index=None, forms=None):
 # =====================================================================
 # Data as Python 2 showed it, for the commands of bin/
 
-__all__ += ['load_objects', 'py2repr', 'py2str', 'stored_values']
+__all__ += ['ascii_name', 'load_objects', 'py2repr', 'py2str',
+            'stored_values']
 
 
 def load_objects(fp, marshal=False):
@@ -3921,3 +3925,20 @@ def stored_values(mlist):
         config[key] = value
     raw = loads_pickle(dumps_config(config, mlist._config_forms))
     return dict([(k.decode('ascii'), v) for k, v in raw.items()])
+
+
+def ascii_name(mlist, addr, name):
+    """Return the real name of member addr as Python 2 printed the stored
+    value in ASCII: '?' per non-ASCII byte or character."""
+    from Mailman import Utils
+    if not name:
+        return ''
+    key = Utils.lower_ascii(addr)
+    config = {'preferred_language': mlist.preferred_language,
+              'usernames': {key: name}}
+    stored = loads_pickle(dumps_config(
+        config, mlist._config_forms))[b'usernames'][key.encode(
+            'ascii', 'surrogateescape')]
+    if isinstance(stored, bytes):
+        return re.sub(rb'[\x80-\xff]', b'?', stored).decode('ascii')
+    return Utils.encode_text(stored, 'ascii').decode('ascii')

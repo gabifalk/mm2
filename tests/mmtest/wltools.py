@@ -42,6 +42,15 @@ def age_bounce_info(mlist, address, days):
     mlist.Save()
 
 
+def set_member_name(mlist, address, name):
+    """Give a member a full name as the web does: text, which the list
+    stores as unicode (``name`` is UTF-8 on Python 2)."""
+    if isinstance(name, bytes):
+        name = name.decode('utf-8')
+    mlist.setMemberName(address, name)
+    mlist.Save()
+
+
 def set_member_password(mlist, address, password):
     """Give a member a known password (add_members assigns random ones)."""
     mlist.setMemberPassword(address, password)
@@ -100,13 +109,30 @@ def add_raw_member(mlist, address, digest, text):
     old databases held: an invalid address (``text`` '0') or one stored as a
     text (unicode) object (``text`` '1'; ``address`` is UTF-8).  ``digest``
     is '1' for a digest member."""
+    import os
     if int(text) and isinstance(address, bytes):
         address = address.decode('utf-8')
     key = address.lower()
-    members = mlist.digest_members if int(digest) else mlist.members
-    members[key] = 0
-    mlist.passwords[key] = 'secret'
-    mlist.Save()
+    attr = 'digest_members' if int(digest) else 'members'
+    try:
+        from Mailman import Storage
+    except ImportError:
+        Storage = None
+    if not int(text) or Storage is None:
+        getattr(mlist, attr)[key] = 0
+        mlist.passwords[key] = 'secret'
+        mlist.Save()
+        return
+    # Python 3 stores every address as a byte string: the unicode object
+    # goes into config.pck in Storage's raw form, where str is unicode.
+    path = os.path.join(mlist.fullpath(), 'config.pck')
+    with open(path, 'rb') as fp:
+        raw = Storage.load_pickle(fp)
+    raw[attr.encode('ascii')][key] = 0
+    raw[b'passwords'][key] = b'secret'
+    data = Storage.dumps_pickle(raw, 1)
+    with open(path, 'wb') as fp:
+        fp.write(data)
 
 
 def member_passwords(mlist):

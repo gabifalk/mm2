@@ -8,9 +8,8 @@ built by mmtest.oldmailman), on lists of the same name, so that 2.1.39
 shows what it stores for the same actions.  The input differs only as
 the entry points receive it: a web form gives a CGI of 2.1.39 the bytes
 of the page's charset, and a CGI of Python 3 the text decoded from them
-with surrogateescape; bin/add_members reads the bytes of its input (as
-text in the locale's encoding, UTF-8 here, with surrogateescape on
-Python 3).
+with surrogateescape; bin/add_members reads the bytes of its input (on
+Python 3 as ASCII text with surrogate escapes for the other bytes).
 
 Where the entry point itself cannot run yet on Python 3, an action
 makes the MailList calls that the entry point makes; its docstring

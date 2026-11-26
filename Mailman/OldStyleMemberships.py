@@ -241,7 +241,7 @@ class OldStyleMemberships(MemberAdaptor.MemberAdaptor):
         self.__assertIsMember(member)
         # Get the old values
         memberkey = Utils.lower_ascii(member)
-        fullname = self.getMemberName(memberkey)
+        fullname = self.__stored_name(memberkey)
         flags = self.__mlist.user_options.get(memberkey, 0)
         digestsp = self.getMemberOption(memberkey, mm_cfg.Digests)
         password = self.__mlist.passwords.get(memberkey,
@@ -264,6 +264,23 @@ class OldStyleMemberships(MemberAdaptor.MemberAdaptor):
           and not nodelete:
             self.__mlist.delivery_status[Utils.lower_ascii(newaddress)] = \
                 delivery
+
+    def __stored_name(self, memberkey):
+        # The member's name, as a Storage.ByteString if the list stores it
+        # as a byte string where its rule would write a unicode, so that
+        # it keeps that form under a new address.
+        from Mailman import Storage
+        fullname = self.getMemberName(memberkey)
+        forms = getattr(self.__mlist, '_config_forms', None)
+        if type(fullname) is not str or forms is None:
+            return fullname
+        item = forms.items.get('usernames', {}).get(memberkey)
+        if item is None or type(item[1]) is not bytes:
+            return fullname
+        charset = Storage.config_charset(self.__mlist.preferred_language)
+        if item[1].decode(charset, 'surrogateescape') != fullname:
+            return fullname
+        return Storage.ByteString(fullname)
 
     def setMemberPassword(self, memberkey, password):
         assert self.__mlist.Locked()

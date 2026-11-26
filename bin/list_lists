@@ -53,6 +53,7 @@ from Mailman import mm_cfg
 from Mailman import MailList
 from Mailman import Utils
 from Mailman import Errors
+from Mailman import Storage
 from Mailman.i18n import C_
 
 program = sys.argv[0]
@@ -129,7 +130,15 @@ def main():
         if bare:
             print(mlist.internal_name())
         else:
-            description = mlist.description or C_('[no description available]')
+            # The description is printed as the bytes the list stores,
+            # which are surrogate escapes in the text.
+            description = mlist.description
+            if description:
+                charset = Storage.config_charset(mlist.preferred_language)
+                description = Utils.encode_text(description, charset).decode(
+                    'ascii', 'surrogateescape')
+            else:
+                description = C_('[no description available]')
             print('   ', format % (mlist.real_name, description))
 
 

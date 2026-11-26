@@ -95,6 +95,7 @@ from Mailman import Errors
 from Mailman import Message
 from Mailman import MailList
 from Mailman import MemberAdaptor
+from Mailman import Storage
 from Mailman.UserDesc import UserDesc
 
 _ = i18n._
@@ -115,14 +116,18 @@ def usage(status, msg=''):
 
 
 def readfile(filename):
+    # The lines are kept as the bytes read: names are stored as those
+    # bytes, so a file must be in the list's charset.  Bytes outside ASCII
+    # are surrogate escapes in the text.
     if filename == '-':
-        fp = sys.stdin
+        fp = sys.stdin.buffer
         closep = 0
     else:
-        fp = open(filename)
+        fp = open(filename, 'rb')
         closep = 1
     # strip all the lines of whitespace and discard blank lines
-    lines = list(filter(None, [line.strip() for line in fp.readlines()]))
+    lines = list(filter(None, [line.strip().decode('ascii', 'surrogateescape')
+                               for line in fp.readlines()]))
     if closep:
         fp.close()
     return lines
@@ -130,8 +135,8 @@ def readfile(filename):
 
 
 def readmsgfile(filename):
-    lines = open(filename).read()
-    return lines
+    with open(filename, 'rb') as fp:
+        return fp.read().decode('ascii', 'surrogateescape')
 
 
 
@@ -140,7 +145,16 @@ class Tee:
         self.__outfp = outfp
 
     def write(self, msg):
-        sys.stdout.write(i18n.tolocale(msg))
+        # The text goes to the terminal as the bytes of the translation's
+        # charset (the list's for a member's name), converted for the
+        # locale by tolocale().
+        translation = i18n.get_translation()
+        charset = translation.charset() or getattr(
+            translation, 'mm_language_charset', None) or 'us-ascii'
+        sys.stdout.flush()
+        sys.stdout.buffer.write(
+            i18n.tolocale(Utils.encode_text(msg, charset)))
+        sys.stdout.buffer.flush()
         self.__outfp.write(msg)
 
 
@@ -165,6 +179,9 @@ def addall(mlist, members, digest, ack, outfp, nomail, invite, invite_msg):
                     continue
                 mlist.InviteNewMember(userdesc, invite_msg)
             else:
+                # The name is stored as the bytes read, as a byte string
+                # also when it is ASCII.
+                userdesc.fullname = Storage.ByteString(userdesc.fullname)
                 mlist.ApprovedAddMember(userdesc,
                                         ack=ack,
                                         admin_notif=False,

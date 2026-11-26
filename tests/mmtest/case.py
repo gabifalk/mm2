@@ -172,6 +172,11 @@ class MailmanTestCase(unittest.TestCase):
         self._withlist('add_raw_member', listname, to_bytes(address),
                        str(int(digest)), str(int(text)))
 
+    def set_member_name(self, listname, address, name):
+        """Set a member's full name as the web does, as text (stored as
+        unicode), through bin/withlist."""
+        self._withlist('set_member_name', listname, address, to_bytes(name))
+
     def set_member_password(self, listname, address, password):
         """Give a member a known password (add_members makes random ones)
         through bin/withlist."""

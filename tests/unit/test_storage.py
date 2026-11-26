@@ -2433,6 +2433,26 @@ class ConfigDumpTest(StorageTestCase):
         config.update(attrs)
         return config
 
+    def test_byte_string_is_written_as_a_byte_string(self):
+        # A ByteString is written as a Python 2 str in the list's charset
+        # whatever the rule: a name that the NAME rule writes as unicode.
+        config = self.new_list(usernames={
+            'a@example.com': Storage.ByteString('Jane'),
+            'b@example.com': Storage.ByteString('J\xf6rg'),
+            'c@example.com': 'Jane'})
+        raw = Storage.loads_pickle(Storage.dumps_config(config))
+        self.assertTypedEqual(raw[b'usernames'], {
+            b'a@example.com': b'Jane', b'b@example.com': b'J\xf6rg',
+            b'c@example.com': 'Jane'})
+        # It reads back as the text, and is written back as it was read.
+        forms = Storage.ConfigForms()
+        again = Storage.loads_config(Storage.dumps_config(config),
+                                     forms=forms)
+        self.assertEqual(again['usernames']['a@example.com'], 'Jane')
+        self.assertTypedEqual(Storage.loads_pickle(
+            Storage.dumps_config(again, forms))[b'usernames'],
+            raw[b'usernames'])
+
     def test_rules(self):
         from Mailman.Bouncer import _BounceInfo
         info = _BounceInfo('b@example.com', 2.0, (2026, 11, 24), 3)

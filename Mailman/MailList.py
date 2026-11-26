@@ -35,8 +35,7 @@ from urllib.parse import urlparse
 from types import *
 
 import email.iterators
-from email.utils import formataddr
-from Mailman.Utils import getaddresses, parseaddr
+from Mailman.Utils import formataddr, getaddresses, parseaddr
 from email.header import Header
 
 from Mailman import mm_cfg
@@ -1130,8 +1129,6 @@ class MailList(HTMLFormatter, Deliverer, ListAdmin,
                 subject = _('%(realname)s subscription notification')
             finally:
                 i18n.set_translation(otrans)
-            if isinstance(name, unicode):
-                name = name.encode(Utils.GetCharSet(lang), 'replace')
             text = Utils.maketext(
                 "adminsubscribeack.txt",
                 {"listname" : realname,
@@ -1336,8 +1333,6 @@ class MailList(HTMLFormatter, Deliverer, ListAdmin,
             name = self.getMemberName(newaddr)
             if name is None:
                 name = ''
-            if isinstance(name, unicode):
-                name = name.encode(Utils.GetCharSet(lang), 'replace')
             text = Utils.maketext(
                 'adminaddrchgack.txt',
                 {'name'    : name,

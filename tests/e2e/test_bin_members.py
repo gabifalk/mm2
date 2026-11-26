@@ -369,15 +369,16 @@ class AddMembersTest(MembersBase):
         res = self.run_bin('add_members', '-r', '/nonexistent/file', 'test')
         self.assertEqual(res.rc, 1)
         self.assertEqual(res.out, u'')
-        self.assertIn(u"IOError: [Errno 2] No such file or directory: "
-                      u"'/nonexistent/file'", res.err)
+        # Python 3 names the subclass of IOError (OSError) in the traceback.
+        self.assertIn(u"FileNotFoundError: [Errno 2] No such file or "
+                      u"directory: '/nonexistent/file'", res.err)
         self.assertEqual(self.members('test'), [])
         # The invite message file likewise.
         res = self.run_bin('add_members', '-i', '-m', '/nonexistent/msg',
                            '-r', self.write('a.txt', u'a@example.com\n'),
                            'test')
         self.assertEqual(res.rc, 1)
-        self.assertIn(u'IOError', res.err)
+        self.assertIn(u'FileNotFoundError', res.err)
         self.assertEqual(self.sent(), [])
 
     @unittest.expectedFailure
@@ -930,7 +931,8 @@ class FindMemberTest(MembersBase):
         res = self.run_bin('find_member', '[')
         self.assertEqual(res.rc, 1)
         self.assertEqual(res.out, u'')
-        self.assertIn(u'sre_constants.error', res.err)
+        # Python 3 names the exception re.error (re.PatternError from 3.13).
+        self.assertRegex(res.err, u'\nre\\.(error|PatternError): ')
 
     @unittest.expectedFailure
     def test_find_member_bad_regex_is_reported(self):
@@ -1114,6 +1116,34 @@ class ListMembersTest(MembersBase):
         res = self.run_bin('list_members', 'test')
         self.assertEqual(res.rc, 0)
 
+    def test_names_stored_as_text(self):
+        # A name stored as unicode (as the web stores it) is printed with
+        # one question mark per character, whatever the list's charset;
+        # a name stored as bytes (by add_members) with one per byte.
+        self.create_list('ru', owner=OWNER, language='ru')     # UTF-8
+        self.create_list('ja', owner=OWNER, language='ja')     # EUC-JP
+        self.subscribe('ru', A, B, realnames={B: u'\u041e\u043b\u044f'})
+        self.subscribe('ja', A)
+        self.set_member_name('ru', A, u'\u0418\u0432\u0430\u043d')
+        self.set_member_name('ja', A, u'\u65e5\u672c\u8a9e')
+        self.assertEqual(self.member_info('ru', A)['name_type'], 'unicode')
+        self.assertEqual(self.member_info('ru', B)['name_type'], 'str')
+        self.assertEqual(self.run_ok('list_members', '-f', 'ru').out_bytes,
+                         b'???? <a@example.com>\n'
+                         b'?????? <b@example.com>\n')
+        self.assertEqual(self.run_ok('list_members', '-f', 'ja').out_bytes,
+                         b'??? <a@example.com>\n')
+        # sync_members prints the names of the members it removes alike
+        # (after a label in the list's language).
+        path = self.write('empty.txt', u'c@example.com\n')
+        res = self.run_ok('sync_members', '-w=no', '-g=no', '-a=no',
+                          '-f', path, 'ru')
+        lines = res.out_bytes.splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        for shown in (b' ???? <a@example.com>', b' ?????? <b@example.com>'):
+            self.assertEqual(len([l for l in lines if l.endswith(shown)]), 1,
+                             lines)
+
     def test_list_members_non_ascii_names(self):
         # --fullnames prints names in the default encoding (ASCII) with
         # 'replace': the bytes stored in the list are shown as one question
@@ -1158,6 +1188,31 @@ class CloneMemberTest(MembersBase):
         self.set_member_option('test', A, 'Moderate')
         self.set_member_option('test', A, 'DontReceiveOwnPosts')
         self.set_member_password('test', A, 'apw')
+
+    def test_clone_keeps_the_type_of_the_name(self):
+        # add_members stores the bytes it reads, as a byte string also
+        # when they are ASCII; the web stores unicode.  A clone keeps the
+        # type of the original's name.
+        self.create_list('test', owner=OWNER)
+        self.create_list('ru', owner=OWNER, language='ru')
+        self.subscribe('test', A, B, realnames={A: u'Ann A',
+                                                B: u'J\xfcrgen'})
+        self.subscribe('ru', A, C)
+        self.set_member_name('ru', A, u'\u0418\u0432\u0430\u043d')
+        self.set_member_name('ru', C, u'Carl')
+        self.assertEqual(self.member_info('test', A)['name_type'], 'str')
+        self.assertEqual(self.member_info('test', B)['name_type'], 'str')
+        self.assertEqual(self.member_info('ru', A)['name_type'], 'unicode')
+        self.assertEqual(self.member_info('ru', C)['name_type'], 'unicode')
+        for listname, old in (('test', A), ('test', B), ('ru', A),
+                              ('ru', C)):
+            new = 'new-' + old
+            self.run_ok('clone_member', '-l', listname, old, new)
+            before = self.member_info(listname, old)
+            after = self.member_info(listname, new)
+            self.assertEqual((after['name_type'], after['name_hex']),
+                             (before['name_type'], before['name_hex']),
+                             (listname, old))
 
     def test_clone_member(self):
         self.make_lists()
@@ -1329,6 +1384,16 @@ processing mailing list: other
 
 
 class PasswordToolsTest(MembersBase):
+    def test_change_pw_non_ascii_password(self):
+        # The password is the bytes typed (UTF-8 here), printed back as
+        # they are; the list's password is the digest of those bytes.
+        self.create_list('test', owner=OWNER)
+        res = self.run_ok('change_pw', '-q', '-l', 'test', '-p',
+                          u'geh\xebim')
+        self.assertEqual(res.out_bytes,
+                         b'New test password: geh\xc3\xabim\n')
+        self.assertTrue(self.list_password_ok('test', u'geh\xebim'))
+
     def make_lists(self):
         self.create_list('test', owner=OWNER)
         self.create_list('de', owner=OWNER, language='de')
@@ -1666,9 +1731,12 @@ class OwnersAdminsListsTest(MembersBase):
             b'        Test - ' + b'x' * 69])
         self.assertEqual(lines[5:], [b''])
         # The bytes are those of the list's charset, ISO-8859-1: nothing
-        # converts them for the terminal.
-        self.assertEqual(self.list_config('de')['description'],
-                         b'Liste f\xfcr \xc4nderungen')
+        # converts them for the terminal.  The list stores them as a byte
+        # string (bin/dumpdb shows Python 2's types).
+        self.assertIn(u"'description': 'Liste f\\xfcr \\xc4nderungen'",
+                      self.dump('de'))
+        self.assertIn(b'\ndescription = "Liste f\xfcr \xc4nderungen"\n',
+                      self.run_ok('config_list', '-o', '-', 'de').out_bytes)
 
     def test_list_lists_unicode_description_is_listed(self):
         self.create_list('de', owner=OWNER, language='de')

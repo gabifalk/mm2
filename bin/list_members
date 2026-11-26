@@ -82,12 +82,10 @@ from Mailman import Utils
 from Mailman import MailList
 from Mailman import Errors
 from Mailman import MemberAdaptor
+from Mailman import Storage
 from Mailman.i18n import C_
 
-from email.utils import formataddr
-
 PROGRAM = sys.argv[0]
-ENC = sys.getdefaultencoding()
 COMMASPACE = ', '
 
 
@@ -111,12 +109,11 @@ def usage(code, msg=''):
 
 
 
-def safe(s):
-    if not s:
-        return ''
-    if isinstance(s, unicode):
-        return s.encode(ENC, 'replace')
-    return unicode(s, ENC, 'replace').encode(ENC, 'replace')
+def printaddr(fp, line):
+    # The bytes of an address outside ASCII are written as they are; an
+    # address stored as a unicode object with characters outside ASCII
+    # cannot be written (see -u).
+    fp.write(line.encode('ascii', 'surrogateescape') + b'\n')
 
 
 def isinvalid(addr):
@@ -126,8 +123,17 @@ def isinvalid(addr):
     except Errors.EmailAddressError:
         return True
 
-def isunicode(addr):
-    return isinstance(addr, unicode)
+def isunicode(mlist, addr):
+    # Whether the address is stored as a unicode rather than a byte
+    # string; _config_forms records only strings read in a non-default form.
+    forms = mlist._config_forms
+    if forms is None:
+        return False
+    for attr in ('members', 'digest_members'):
+        item = forms.items.get(attr, {}).get(addr)
+        if item is not None and isinstance(item[0], str):
+            return True
+    return False
 
 
 
@@ -233,14 +239,14 @@ def main():
 
     if outfile:
         try:
-            fp = open(outfile, 'w')
+            fp = open(outfile, 'wb')
         except IOError:
             print(C_(
                   'Could not open file for writing:'), outfile,
                   file=sys.stderr)
             sys.exit(1)
     else:
-        fp = sys.stdout
+        fp = sys.stdout.buffer
 
     try:
         mlist = MailList.MailList(listname, lock=False)
@@ -265,7 +271,7 @@ def main():
             showit = False
             if invalidonly and isinvalid(addr):
                 showit = True
-            if unicodeonly and isunicode(addr):
+            if unicodeonly and isunicode(mlist, addr):
                 showit = True
             if moderatedonly and mlist.getMemberOption(addr, mm_cfg.Moderate):
                 showit = True
@@ -273,7 +279,8 @@ def main():
                                                              mm_cfg.Moderate):
                 showit = True
             if showit:
-                print(formataddr((safe(name), addr)), file=fp)
+                name = Storage.ascii_name(mlist, addr, name)
+                printaddr(fp, Utils.formataddr((name, addr)))
         return
     if regular:
         rmembers.sort()
@@ -282,7 +289,8 @@ def main():
             # Filter out nomails
             if nomail and not whymatches(mlist, addr, why):
                 continue
-            print(formataddr((safe(name), addr)), file=fp)
+            name = Storage.ascii_name(mlist, addr, name)
+            printaddr(fp, Utils.formataddr((name, addr)))
     if digest:
         dmembers.sort()
         for addr in dmembers:
@@ -299,7 +307,8 @@ def main():
                 # They're getting MIME digests
                 if kind == 'plain':
                     continue
-            print(formataddr((safe(name), addr)), file=fp)
+            name = Storage.ascii_name(mlist, addr, name)
+            printaddr(fp, Utils.formataddr((name, addr)))
 
 
 
