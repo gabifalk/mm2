@@ -2941,73 +2941,6 @@ def _queue_text_to_raw(value, charset):
     return str(value)
 
 
-# Python 2's email.header.Header folded at 76 columns, Python 3's folds
-# at 78.
-_PY2_MAXLINELEN = 76
-_CHARSET_STATE = ('input_charset', 'header_encoding', 'body_encoding',
-                  'output_charset', 'input_codec', 'output_codec')
-
-
-_HEADER_ATTRIBUTES = ('_chunks', '_maxlinelen', '_headerlen',
-                      '_continuation_ws')
-# Whether Python 3's Header has the attributes _py2_header_text() reads:
-# None until it is first used.
-_header_attributes_ok = None
-
-
-def _py2_header_text(h):
-    # Turn a Python 3 Header into the text that str() gave in Python 2 of
-    # a Header built with the same arguments: Python 3's Header joins the
-    # chunks and folds the lines otherwise (a space more between chunks,
-    # a longer line), so its chunks are encoded with Python 2.7's
-    # algorithm (_Py2Header), each as the bytes Python 2 kept for it, in
-    # the output codec of its charset.  A Header made with the default
-    # line length gets Python 2's default.  This reads private attributes
-    # of Python 3's Header; where they are missing, or the Header holds
-    # what that algorithm cannot take, Python 3's own encode() is used,
-    # and logged, but for chunks in unknown-8bit, which Python 2 did not
-    # have.
-    global _header_attributes_ok
-    import email.header
-    from Mailman.Logging.Syslog import syslog
-    if _header_attributes_ok is None:
-        _header_attributes_ok = all(hasattr(h, name)
-                                    for name in _HEADER_ATTRIBUTES)
-        if not _header_attributes_ok:
-            syslog('error', 'email.header.Header has not got the attributes '
-                   '%s: Header values in queue metadata are written as '
-                   'Python 3 encodes them', ', '.join(_HEADER_ATTRIBUTES))
-    if not _header_attributes_ok:
-        return h.encode()
-    if any(str(charset) == 'unknown-8bit' for text, charset in h._chunks):
-        return h.encode()
-    try:
-        chunks = []
-        for text, charset in h._chunks:
-            state = {}
-            for name in _CHARSET_STATE:
-                v = getattr(charset, name)
-                state[name] = v.encode('ascii') if type(v) is str else v
-            codec = charset.output_codec or 'us-ascii'
-            if type(text) is str:
-                text = text.encode(codec, 'surrogateescape')
-            chunks.append((text, _Py2Charset(
-                Instance('email.charset', 'Charset', state))))
-        maxlinelen = h._maxlinelen
-        if maxlinelen == email.header.MAXLINELEN:
-            maxlinelen = _PY2_MAXLINELEN
-        cws = h._continuation_ws
-        text = _Py2Header(chunks, maxlinelen - h._headerlen,
-                          maxlinelen - len(cws.replace('\t', ' ' * 8)),
-                          cws.encode('ascii')).encode()
-        return text.decode('ascii', 'surrogateescape')
-    except Exception as e:
-        syslog('error', 'Header %s in queue metadata written as Python 3 '
-               'encodes it: %s: %s', _short(h.encode()),
-               e.__class__.__name__, e)
-        return h.encode()
-
-
 def _queue_to_raw(value, memo, depth, where, charset):
     # Shared values are converted once, by id (value keeps them alive).
     from email.header import Header
@@ -3019,7 +2952,8 @@ def _queue_to_raw(value, memo, depth, where, charset):
             memo[id(value)] = _queue_text_to_raw(value, charset)
         return memo[id(value)]
     if isinstance(value, Header):
-        return _queue_text_to_raw(_py2_header_text(value), charset)
+        from Mailman.Message import py2_header_text
+        return _queue_text_to_raw(py2_header_text(value), charset)
     if id(value) in memo:
         return memo[id(value)]
     if depth >= _QUEUE_DEPTH:
@@ -3400,7 +3334,8 @@ def _plain(value, depth=0):
                 for k, v in value.items()}
     import email.header
     if t is email.header.Header:
-        return _py2_header_text(value)
+        from Mailman.Message import py2_header_text
+        return py2_header_text(value)
     raise TypeError('cannot store a %s in the requests database' % t.__name__)
 
 

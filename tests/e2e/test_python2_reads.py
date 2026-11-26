@@ -625,7 +625,8 @@ class Python2ReadsTest(unittest.TestCase):
                     q.endswith('/message'):
                 out[q] = (twin[q], port[q])
                 self.check_notice(q, twin[q][1], port[q][1])
-        self.assertIn(news + '/message', out)
+        # The queued news post is the same as the one 2.1.39 queued.
+        self.assertNotIn(news + '/message', out)
         return out
 
     def check_notice(self, path, twin, port):
@@ -633,17 +634,13 @@ class Python2ReadsTest(unittest.TestCase):
         (canon_message() forms): for an English member of a list in
         another language (us-ascii notices holding the list's text) 2.1.39
         sends the bytes of the list's charset (8bit), the port question
-        marks; Russian text is wrapped by characters, not by bytes; the
-        prefixed Subject: of the queued news post has two spaces after
-        the prefix."""
+        marks; Russian text is wrapped by characters, not by bytes."""
         self.assertEqual(len(twin), len(port), path)
         for t, p in zip(twin, port):
             if t == p:
                 continue
             if 'Dora@example.de' in path or 'John@example.com' in path:
                 self.assertEqual(p, re.sub(r'[^\x00-\x7f]', '?', t), path)
-            elif t == u'Subject: [Рус] Письмо в очереди':
-                self.assertEqual(p, u'Subject: [Рус]  Письмо в очереди')
             else:
                 self.assertNotEqual(re.sub(r'[\x00-\x7f]', '', t), '', path)
                 self.assertEqual(p.split(), t.split(), path)
