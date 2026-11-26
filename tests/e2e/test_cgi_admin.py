@@ -975,7 +975,7 @@ class CSRFTest(AdminBase):
     def test_csrf_empty_token_crashes_the_script(self):
         # An empty token is not refused: marshal.loads('') raises an
         # EOFError that csrf_check does not catch (see KNOWN-BUGS, entry
-        # 'Empty CSRF token crashes the options CGI').  admin.py checks the
+        # 'Empty CSRF token crashes the admin CGIs').  admin.py checks the
         # token before the authentication, so no login is needed.
         cookies = self.make_list()
         self.allow_errors = True
@@ -994,8 +994,8 @@ class CSRFTest(AdminBase):
 
     @unittest.expectedFailure
     def test_csrf_empty_token_is_refused(self):
-        # See KNOWN-BUGS, entry 'Empty CSRF token crashes the options
-        # CGI'.
+        # See KNOWN-BUGS, entry 'Empty CSRF token crashes the admin
+        # CGIs'.
         cookies = self.make_list()
         self.allow_errors = True
         page = self.get('general', cookies)
