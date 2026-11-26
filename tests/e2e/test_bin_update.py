@@ -399,6 +399,30 @@ class BinUpdateTest(CGIBase):
         self.assertIn('victor@example.com', self.members('oldlist'))
         self.sent()
 
+    def test_pending_214_record_that_cannot_be_stored(self):
+        # A record of data/pending.pck that Mailman 2.1 could not have
+        # stored in a list's pending.pck (an address with non-ASCII text
+        # where it stores a byte string) is reported, logged and
+        # dropped; the other records are pended.
+        self.make_oldlist()
+        self.allow_errors = True
+        path = self.var('data', 'pending.pck')
+        db = {'good': ('E', 'oldlist', MEMBERS[0]),
+              'bad': ('E', 'oldlist', u'b\xf6b@example.com'),
+              'evictions': {'good': 1075000000.0, 'bad': 1075000000.0},
+              'version': 2}
+        self.assert_ok(self.run_cmd([
+            '-c', 'import pickle; pickle.dump(%r, open(%r, "wb"), 0)'
+            % (db, path)]))
+        res, text = self.update('-f')
+        self.assertEqual((res.rc, res.err), (0, u''), text)
+        self.assertIn(u"Ignoring bad pended data: bad: ('E', 'oldlist', "
+                      u"'b\xf6b@example.com')\n", text)
+        self.assertIn(u'oldlist: pended data bad not stored',
+                      self.log('error'))
+        self.assertEqual(self.pending_cookies('oldlist'), [('E', 'good')])
+        self.assertFalse(os.path.exists(path))
+
     # -- files in $prefix --------------------------------------------------
 
     def test_language_templates_moved(self):
@@ -411,7 +435,11 @@ class BinUpdateTest(CGIBase):
         # file in lists/<list>/, lists/<list>/en/ and the .prev backups,
         # and the templates/ file itself.  A copy that differs (a list's
         # customization) is left where 2.1 does not look, as Utils.py
-        # says bin/update cannot move it.  Nothing else is moved.
+        # says bin/update cannot move it.  Nothing else is moved.  The
+        # lists are updated in the order of their names, and the
+        # templates/ file is gone after the first one, the site list
+        # mailman: oldlist keeps its copies (see KNOWN-BUGS, "bin/update
+        # removes the 2.0 templates of the first list only").
         self.make_oldlist()
         templates = self.prefix('templates')
         listdir = self.var('lists', 'oldlist')
@@ -475,6 +503,24 @@ class BinUpdateTest(CGIBase):
         self.assertTrue(os.path.exists(os.path.join(listdir, 'roster.html')))
         self.assertTrue(os.path.exists(os.path.join(listdir,
                                                     'subscribe.html')))
+
+    @unittest.expectedFailure
+    def test_language_templates_of_every_list_removed(self):
+        # See KNOWN-BUGS, "bin/update removes the 2.0 templates of the
+        # first list only".
+        self.make_oldlist()
+        templates = self.prefix('templates')
+        listdir = self.var('lists', 'oldlist')
+        old = b'<html>listinfo of Mailman 2.0</html>\n'
+        self.remove_later(os.path.join(templates, 'listinfo.html'))
+        self.write(os.path.join(templates, 'listinfo.html'), old)
+        self.write(os.path.join(listdir, 'en', 'listinfo.html'), old)
+        res, text = self.update('-f')
+        self.assertEqual(res.rc, 0, text)
+        self.assertFalse(os.path.exists(os.path.join(templates,
+                                                     'listinfo.html')))
+        self.assertFalse(os.path.exists(os.path.join(listdir, 'en',
+                                                     'listinfo.html')))
 
     def html_archive(self):
         """A pre-1.0b6 archive layout for oldlist: the html archive in
@@ -656,9 +702,10 @@ class BinUpdateTest(CGIBase):
         os.utime(lock, (future, future))
 
     def write_marshal(self, path, value):
-        """Write ``value`` (a repr) with Python 2's marshal."""
+        """Write ``value`` (a repr) in the format of Python 2's marshal
+        (version 2, Python 2.7's default)."""
         res = self.run_cmd(['-c', 'import marshal; marshal.dump(%s, '
-                            'open(%r, "wb"))' % (value, path)])
+                            'open(%r, "wb"), 2)' % (value, path)])
         self.assert_ok(res)
 
     def test_locked_list(self):
@@ -881,6 +928,49 @@ class BinUpdateTest(CGIBase):
         # The message is queued again, with empty metadata.
         self.assertFalse(os.path.exists(pck))
         self.assertEqual(len(self.queue_files().get('in', [])), 1)
+
+    def test_unreadable_files_are_kept(self):
+        # Queue files and databases that cannot be read are reported and
+        # left where they are, with the files that belong to them; the
+        # rest of the upgrade goes on and the version is recorded.
+        self.make_oldlist()
+        qin = self.var('qfiles', 'in')
+        kept = []
+        # A message pickle that is not one, with its metadata.
+        base = os.path.join(qin, '1075000000.5+' + 'a' * 40)
+        self.write(base + '.pck', b'garbage\n')
+        self.write_marshal(base + '.db', "{'listname': 'oldlist'}")
+        kept += [base + '.pck', base + '.db']
+        # Metadata that is not marshal data, with its message.
+        base = os.path.join(qin, '1075000001.5+' + 'b' * 40)
+        self.write(base + '.db', b'\x00\x01')
+        self.write(base + '.msg', u'From: x@example.com\n\nhi\n')
+        kept += [base + '.db', base + '.msg']
+        # A message followed by something that is not a pickle.
+        pck = os.path.join(qin, '1075000002.5+' + 'c' * 40 + '.pck')
+        self.assert_ok(self.run_cmd([
+            '-c', 'import pickle; f = open(%r, "wb"); '
+            'pickle.dump("From: x@example.com\\n\\nhi\\n", f, 1); '
+            'f.write(b"garbage\\n")' % pck]))
+        kept.append(pck)
+        for name in ('pending_subscriptions.db', 'pending.pck',
+                     'gate_watermarks'):
+            self.write(self.var('data', name), b'\x00garbage\n')
+            kept.append(self.var('data', name))
+        res, text = self.update('-f')
+        self.assertEqual((res.rc, res.err), (0, u''), text)
+        for path in kept:
+            self.assertTrue(os.path.exists(path), path)
+        for path in [kept[0], kept[2]] + kept[4:]:
+            self.assertIn(u'Warning!  Cannot read %s, leaving it in place: '
+                          % path, res.out)
+        self.assertIn(u'Updating Mailman 2.0 pending_subscriptions.db '
+                      u'database\n', text)
+        self.assertIn(u'Updating Mailman 2.1.4 pending.pck database\n', text)
+        self.assertEqual(sorted(self.queue_files()['in']),
+                         sorted(os.path.basename(p) for p in kept[:5]))
+        with io.open(self.var('data', 'last_mailman_version')) as f:
+            self.assertEqual(f.read().strip(), self.current_hex())
 
     def test_no_lists(self):
         self.assert_ok(self.run_bin('rmlist', '-a', 'mailman'))

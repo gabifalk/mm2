@@ -614,6 +614,45 @@ class NewRequestsDatabaseTest(VersionsTestCase):
         self.assertIn("VERY BAD NEWS.  Unknown pending request type "
                       "`frobnicate' found for list: u", self.error_log())
 
+    def test_old_requests_keep_their_bytes(self):
+        # The `requests' dict of a 1.x list holds byte strings in the
+        # list's charset, which Load() reads as text.  The post is held
+        # with the bytes it was stored with, and the subscription keeps
+        # the address and password bytes, which Save() writes back as
+        # Python 2 str.
+        from Mailman import Storage
+        body = u'Grüße von Mailman 1.x.\n'.encode('iso-8859-1')
+        text = (b'From: outsider@example.org\nSubject: Alt\n'
+                b'Content-Type: text/plain; charset=iso-8859-1\n\n' + body)
+        password = u'passwört'.encode('iso-8859-1')
+        stored = {
+            b'data_version': 15, b'preferred_language': b'de',
+            b'requests': {
+                b'post': [(3, 900000000.0, (b'outsider@example.org', text),
+                           u'Nur für Mitglieder'.encode('iso-8859-1'),
+                           b'Alt')],
+                b'add_member': [(4, 900000001.0, 0, b'dave@example.com',
+                                 password)],
+            },
+        }
+        state = Storage.loads_config(Storage.dumps_pickle(stored, 1))
+        mlist = self.update(state)
+        [held] = mlist.GetHeldMessageIds()
+        [sub] = mlist.GetSubscriptionIds()
+        when, sender, subject, reason, filename, msgdata = \
+            mlist.GetRecord(held)
+        self.assertEqual(reason, u'Nur für Mitglieder')
+        with open(os.path.join(self.mm_cfg.DATA_DIR, filename), 'rb') as fp:
+            self.assertEqual(fp.read().split(b'\n\n', 1)[1], body)
+        when, addr, fullname, pw, digest, lang = mlist.GetRecord(sub)
+        self.assertEqual((addr, pw), (
+            'dave@example.com', password.decode('ascii', 'surrogateescape')))
+        mlist.Save()
+        with open(os.path.join(mlist.fullpath(), 'request.pck'),
+                  'rb') as fp:
+            db = Storage.load_pickle(fp)
+        self.assertEqual(db[sub][1][3], password)
+
     def test_no_old_requests(self):
         mlist = self.update({'data_version': 15},
                             missing=('requests',))

@@ -51,12 +51,15 @@ def set_member_password(mlist, address, password):
 def member_info(mlist, address):
     """Print what the list stores about a member as ``key=value`` lines:
     options (names of the set option flags), delivery (name of the delivery
-    status), language, topics, name_type (str, unicode or None) and
+    status), language, topics, name_type (str, unicode or None: the type
+    the name has in the stored configuration, which Python 2 loads) and
     name_hex (the stored real name as hex of its bytes; UTF-8 when it is
     stored as text)."""
     import binascii
     from Mailman import mm_cfg
     from Mailman import MemberAdaptor
+    from Mailman import Storage
+    from Mailman import Utils
     names = ['Digests', 'DisableMime', 'DontReceiveOwnPosts',
              'AcknowledgePosts', 'ConcealSubscription',
              'SuppressPasswordReminder', 'ReceiveNonmatchingTopics',
@@ -75,10 +78,20 @@ def member_info(mlist, address):
     if name is None:
         print('name_type=None')
     else:
-        print('name_type=' + type(name).__name__)
-        if not isinstance(name, bytes):
-            name = name.encode('utf-8')
-        print('name_hex=' + binascii.hexlify(name).decode('ascii'))
+        # The name as the list's configuration stores it: a Python 2 str
+        # (bytes) or unicode (str), as Storage.dumps_config() writes it.
+        key = Utils.lower_ascii(address)
+        config = {'preferred_language': mlist.preferred_language,
+                  'usernames': {key: name}}
+        stored = Storage.loads_pickle(Storage.dumps_config(
+            config, mlist._config_forms))
+        [raw] = stored[b'usernames'].values()
+        if isinstance(raw, bytes):
+            print('name_type=str')
+        else:
+            print('name_type=unicode')
+            raw = raw.encode('utf-8')
+        print('name_hex=' + binascii.hexlify(raw).decode('ascii'))
 
 
 def add_raw_member(mlist, address, digest, text):
@@ -358,11 +371,8 @@ def relocate_queues(mlist):
     in place.  ``mlist`` is not used."""
     import os
     import re
-    try:
-        import cPickle as pickle
-    except ImportError:
-        import pickle
     from Mailman import mm_cfg
+    from Mailman import Storage
     for name in sorted(os.listdir(mm_cfg.QUEUE_DIR)):
         qdir = os.path.join(mm_cfg.QUEUE_DIR, name)
         if not os.path.isdir(qdir):
@@ -373,9 +383,9 @@ def relocate_queues(mlist):
             path = os.path.join(qdir, filename)
             fp = open(path, 'rb')
             try:
-                pickle.load(fp)
+                Storage.load_pickle(fp)
                 msgsave = fp.tell()
-                data = pickle.load(fp)
+                data = Storage.queue_metadata_from_raw(Storage.load_pickle(fp))
                 fp.seek(0)
                 msgsave = fp.read(msgsave)
             finally:
@@ -391,7 +401,7 @@ def relocate_queues(mlist):
             fp = open(tmp, 'wb')
             try:
                 fp.write(msgsave)
-                pickle.dump(data, fp, protocol)
+                fp.write(Storage.dumps_queue_metadata(data, protocol))
             finally:
                 fp.close()
             os.rename(tmp, path)

@@ -33,12 +33,10 @@ run again until another version change is detected.
 """
 
 
-import email
-
-
 from Mailman import mm_cfg
 from Mailman import Utils
 from Mailman import Message
+from Mailman import Storage
 from Mailman.Bouncer import _BounceInfo
 from Mailman.MemberAdaptor import UNKNOWN
 from Mailman.Logging.Syslog import syslog
@@ -513,6 +511,19 @@ def CanonicalizeUserOptions(l):
 
 
 
+def _stored_bytes(mlist, text):
+    """The byte string that the list's configuration stored for text.
+
+    The old `requests' attribute is not in Storage.CONFIG_SCHEMA, so its
+    byte strings were read as text in the list's charset, with
+    surrogate escapes for the bytes that did not decode."""
+    charset = Storage.config_charset(mlist.preferred_language)
+    try:
+        return text.encode(charset, 'surrogateescape')
+    except UnicodeError:
+        return text.encode('utf-8', 'surrogateescape')
+
+
 def NewRequestsDatabase(l):
     """With version 1.2, we use a new pending request database schema."""
     r = getattr(l, 'requests', {})
@@ -536,7 +547,7 @@ def NewRequestsDatabase(l):
             for p in v:
                 author, text = p[2]
                 reason = p[3]
-                msg = email.message_from_string(text, Message.Message)
+                msg = Message.message_from_bytes(_stored_bytes(l, text))
                 l.HoldMessage(msg, reason)
             del r[k]
         elif k == 'add_member':
@@ -550,6 +561,11 @@ def NewRequestsDatabase(l):
             #
             # See the note above; the same holds true.
             for ign, ign, digest, addr, password in v:
+                # The address and password are kept as the bytes that
+                # were stored (see Storage.load_config(), the ASCII rule).
+                addr, password = [
+                    _stored_bytes(l, x).decode('ascii', 'surrogateescape')
+                    for x in (addr, password)]
                 l.HoldSubscription(addr, '', password, digest,
                                    mm_cfg.DEFAULT_SERVER_LANGUAGE)
             del r[k]

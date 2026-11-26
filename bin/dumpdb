@@ -49,12 +49,10 @@ from __future__ import print_function
 
 import sys
 import getopt
-import pprint
-import pickle
-import marshal
 
 import paths
 # Import this /after/ paths so that the sys.path is properly hacked
+from Mailman import Storage
 from Mailman.i18n import C_
 
 PROGRAM = sys.argv[0]
@@ -71,6 +69,180 @@ def usage(code, msg=''):
     if msg:
         print(msg, file=fd)
     sys.exit(code)
+
+
+
+# The files hold the values of Python 2, which Mailman.Storage reads in
+# its raw form: a Python 2 str as bytes, a unicode as str, an instance
+# as a Storage.Instance.  They are shown as Python 2's pprint showed
+# them: a str as 'text', a unicode as u'text', the items of a dict
+# sorted by key, an instance as its class showed itself.  A queue entry
+# is read with Storage.load_queue_entry(): its message is shown as its
+# text, its metadata as the values 2.1.39 stores.
+
+def load_marshal(fp):
+    data = fp.read()
+    if not data:
+        return []
+    return [Storage.loads_marshal(data)]
+
+
+def load_pickles(fp):
+    try:
+        msg, data = Storage.load_queue_entry(fp)
+        entry = not fp.read(1)
+    except Storage.CorruptDataError:
+        entry = False
+    if entry:
+        return [msg, Storage.queue_metadata_to_raw(data)]
+    fp.seek(0)
+    return Storage.load_pickles(fp)
+
+
+def write(text):
+    # Python 2 printed the bytes of a str as they are.
+    if isinstance(text, str):
+        text = text.encode('utf-8', 'surrogateescape')
+    sys.stdout.flush()
+    sys.stdout.buffer.write(text + b'\n')
+    sys.stdout.buffer.flush()
+
+
+def py2str(obj):
+    """What str() of obj gave in Python 2."""
+    if isinstance(obj, bytes):
+        return obj.decode('ascii', 'surrogateescape')
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, float):
+        s = '%.12g' % obj
+        if s.lstrip('-').isdigit():
+            s += '.0'
+        return s
+    return py2repr(obj)
+
+
+def _sortkey(item):
+    # Python 2 sorts None first, then numbers, then the other types.
+    key = item[0]
+    if key is None:
+        return (0, 0)
+    if isinstance(key, (bool, int, float)):
+        return (1, key)
+    if isinstance(key, bytes):
+        return (2, key.decode('latin-1'))
+    if isinstance(key, str):
+        return (2, key)
+    return (3, py2repr(key))
+
+
+def _instance_repr(inst):
+    # The __repr__() of the classes that have one, else what Python 2
+    # showed for a classic instance (without its address).
+    state = inst.state if isinstance(inst.state, dict) else {}
+
+    def get(name):
+        return py2str(state.get(name, 'n/a'))
+    if (inst.module, inst.name) == ('Mailman.Bouncer', '_BounceInfo'):
+        return """\
+<bounce info for member %s
+        current score: %s
+        last bounce date: %s
+        email notices left: %s
+        last notice date: %s
+        confirmation cookie: %s
+        >""" % (get('member'), get('score'), get('date'),
+                get('noticesleft'), get('lastnotice'), get('cookie'))
+    if (inst.module, inst.name) == ('Mailman.UserDesc', 'UserDesc'):
+        digest = state.get('digest', 'n/a')
+        if digest == 0:
+            digest = 'no'
+        elif digest == 1:
+            digest = 'yes'
+        secret = []
+        for name in ('fullname', 'password'):
+            value = state.get(name, 'n/a')
+            if isinstance(value, str):
+                value = value.encode('ascii', 'replace')
+            secret.append(py2str(value))
+        return '<UserDesc %s (%s) [%s] [digest? %s] [%s]>' % (
+            get('address'), secret[0], secret[1], py2str(digest),
+            get('language'))
+    try:
+        return str(Storage.message_from_raw(inst))
+    except Storage.CorruptDataError:
+        return '<%s.%s instance>' % (inst.module, inst.name)
+
+
+def py2repr(obj):
+    """What repr() of obj gave in Python 2 (pprint's one-line form)."""
+    if isinstance(obj, bytes):
+        return repr(obj)[1:]
+    if isinstance(obj, str):
+        return 'u' + ascii(obj)
+    if isinstance(obj, Storage.Instance):
+        return _instance_repr(obj)
+    if isinstance(obj, dict):
+        return '{%s}' % ', '.join(
+            '%s: %s' % (py2repr(k), py2repr(v))
+            for k, v in sorted(obj.items(), key=_sortkey))
+    if isinstance(obj, list):
+        return '[%s]' % ', '.join(py2repr(x) for x in obj)
+    if isinstance(obj, tuple):
+        if len(obj) == 1:
+            return '(%s,)' % py2repr(obj[0])
+        return '(%s)' % ', '.join(py2repr(x) for x in obj)
+    if isinstance(obj, int) and not isinstance(obj, bool) and \
+            not -2**63 <= obj < 2**63:
+        return repr(obj) + 'L'
+    if isinstance(obj, (bool, int, float, type(None))):
+        return repr(obj)
+    # The message of a queue entry: Mailman.Message.Message shows its
+    # text, with an envelope header.
+    return str(obj)
+
+
+def _format(obj, out, indent, allowance):
+    # Python 2.7's PrettyPrinter._format(), with indent=4 and width=80.
+    rep = py2repr(obj)
+    seplines = len(rep) > 80 - 1 - indent - allowance
+    if isinstance(obj, dict):
+        out.append('{   ')
+        if obj:
+            indent += 4
+            items = sorted(obj.items(), key=_sortkey)
+            for i, (key, value) in enumerate(items):
+                krep = py2repr(key)
+                if not i:
+                    out.append('%s: ' % krep)
+                elif seplines:
+                    out.append(',\n%s%s: ' % (' ' * indent, krep))
+                else:
+                    out.append(', %s: ' % krep)
+                _format(value, out, indent + len(krep) + 2, allowance + 1)
+        out.append('}')
+        return
+    if isinstance(obj, (list, tuple)):
+        out.append('[' if isinstance(obj, list) else '(')
+        if seplines:
+            out.append('   ')
+        if obj:
+            indent += 4
+            for i, item in enumerate(obj):
+                if i:
+                    out.append(',\n' + ' ' * indent if seplines else ', ')
+                _format(item, out, indent, allowance + 1)
+        if isinstance(obj, tuple) and len(obj) == 1:
+            out.append(',')
+        out.append(']' if isinstance(obj, list) else ')')
+        return
+    out.append(rep)
+
+
+def pprint(obj):
+    out = []
+    _format(obj, out, 0, 0)
+    write(''.join(out))
 
 
 
@@ -113,34 +285,31 @@ def main():
             usage(1, C_('Please specify either -p or -m.'))
 
     # Handle dbs
-    pp = pprint.PrettyPrinter(indent=4)
     if filetype == 1:
-        load = marshal.load
         typename = 'marshal'
     else:
-        load = pickle.load
         typename = 'pickle'
-    fp = open(filename)
+    fp = open(filename, 'rb')
     m = []
     try:
         cnt = 1
         if doprint:
             print(C_('[----- start %(typename)s file -----]'))
-        while True:
-            try:
-                obj = load(fp)
-            except EOFError:
-                if doprint:
-                    print(C_('[----- end %(typename)s file -----]'))
-                break
+        if filetype == 1:
+            objects = load_marshal(fp)
+        else:
+            objects = load_pickles(fp)
+        for obj in objects:
             if doprint:
                 print(C_('<----- start object %(cnt)s ----->'))
-                if isinstance(obj, str):
-                    print(obj)
+                if isinstance(obj, bytes):
+                    write(obj)
                 else:
-                    pp.pprint(obj)
+                    pprint(obj)
             cnt += 1
             m.append(obj)
+        if doprint:
+            print(C_('[----- end %(typename)s file -----]'))
     finally:
         fp.close()
     return m

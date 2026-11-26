@@ -138,8 +138,11 @@ confirmation string").  Asserted by the `expectedFailure` test
   `test_language_templates_moved`, golden `upgrade/bin_update/templates`).
 - When `bin/update` splits the site-wide `data/pending.pck` of 2.1.4 and
   older, it gives each held-message confirmation (`H`) to the first list,
-  in directory order, that holds a request with its id, and drops a
-  second `H` with the same id with a warning.  Request ids are per list,
+  in directory order, that holds a held message with its id, and drops a
+  second `H` with the same id with a warning.  (2.1.39 took any request
+  with the id, also a subscription or an unsubscription awaiting
+  approval, so a list holding no message could get the `H`; the port
+  matches only held messages.)  Request ids are per list,
   so the cookie that survives may be the one mailed to the sender of
   another list's held post: the link in that old notice then cancels
   (discards) the held post with that id on the list that got the cookie,
@@ -723,6 +726,23 @@ For a list from before 1.0b6, whose mbox was the file
 too), so the old posts are left out of every rebuilt archive.  Expected:
 the old mbox ends up in `<list>.mbox/<list>.mbox`.  Asserted by the
 `expectedFailure` test `BinUpdateTest.test_old_mbox_is_archived`.
+
+## bin/update removes the 2.0 templates of the first list only
+
+Found by: `tests/e2e/test_bin_update.py`
+`BinUpdateTest.test_language_templates_moved` (golden
+`upgrade/bin_update/templates`).
+
+`move_language_templates()` runs for each list in turn.  For every
+template of `templates/en/` that the top-level `templates/` of 2.0
+still has, it removes the list's identical copies (in `lists/<list>/`,
+`lists/<list>/en/` and the `.prev` backups) and then the `templates/`
+file itself.  So only the first list updated gets its copies removed:
+for every later list the `templates/` file is gone and its copies are
+kept, and a copy in `lists/<list>/en/`, which 2.1 searches before
+`templates/en/`, keeps showing the 2.0 page.  Expected: the copies of
+every list are removed.  Asserted by the `expectedFailure` test
+`BinUpdateTest.test_language_templates_of_every_list_removed`.
 
 ## bin/update does not remove 2.0's MailCommandHandler.py
 
