@@ -1391,6 +1391,15 @@ def get_org_dom(domain):
     return _get_dom(d, l)
 
 
+def _resolver():
+    # Behave as dnspython 1's query() with resolve(..., search=True):
+    # ignore "options ndots" of resolv.conf, and its 30 second lifetime.
+    resolver = dns.resolver.Resolver()
+    resolver.ndots = 1
+    resolver.lifetime = 30.0
+    return resolver
+
+
 # This takes an email address, and returns True if DMARC policy is p=reject
 # or possibly quarantine.
 def IsDMARCProhibited(mlist, email):
@@ -1420,10 +1429,11 @@ def IsDMARCProhibited(mlist, email):
 def _DMARCProhibited(mlist, email, dmarc_domain, org=False):
 
     try:
-        resolver = dns.resolver.Resolver()
+        resolver = _resolver()
         resolver.timeout = float(mm_cfg.DMARC_RESOLVER_TIMEOUT)
         resolver.lifetime = float(mm_cfg.DMARC_RESOLVER_LIFETIME)
-        txt_recs = resolver.query(dmarc_domain, dns.rdatatype.TXT)
+        txt_recs = resolver.resolve(dmarc_domain, dns.rdatatype.TXT,
+                                    search=True)
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         return 'continue'
     except (dns.resolver.NoNameservers):
@@ -1451,13 +1461,17 @@ def _DMARCProhibited(mlist, email, dmarc_domain, org=False):
         for txt_rec in txt_recs.response.answer:
             # Don't be fooled by an answer with uppercase in the name.
             name = lower_ascii(txt_rec.name.to_text())
+            # Only the first record of each rrset is read.
+            first = next(iter(txt_rec))
             if txt_rec.rdtype == dns.rdatatype.CNAME:
                 cnames[name] = (
-                    txt_rec.items[0].target.to_text())
+                    first.target.to_text())
             if txt_rec.rdtype != dns.rdatatype.TXT:
                 continue
+            # The strings of a TXT record are bytes.  Those that are not
+            # UTF-8 are kept as surrogate escapes.
             results_by_name.setdefault(name, []).append(
-                "".join(txt_rec.items[0].strings))
+                b''.join(first.strings).decode('utf-8', 'surrogateescape'))
         expands = list(want_names)
         seen = set(expands)
         while expands:
@@ -1489,11 +1503,14 @@ def _DMARCProhibited(mlist, email, dmarc_domain, org=False):
                         dmarc_domain, len(dmarcs))
                 return False
             for entry in dmarcs:
-                mo = re.search(r'\bsp=(\w*)\b', entry, re.IGNORECASE)
+                # re.ASCII: a tag value is ASCII, as \w was for bytes.
+                mo = re.search(r'\bsp=(\w*)\b', entry,
+                               re.IGNORECASE | re.ASCII)
                 if org and mo:
                     policy = mo.group(1).lower()
                 else:
-                    mo = re.search(r'\bp=(\w*)\b', entry, re.IGNORECASE)
+                    mo = re.search(r'\bp=(\w*)\b', entry,
+                                   re.IGNORECASE | re.ASCII)
                     if mo:
                         policy = mo.group(1).lower()
                     else:
@@ -1659,9 +1676,9 @@ def banned_ip(ip):
                                                            parts[2],
                                                            parts[1],
                                                            parts[0])
-    resolver = dns.resolver.Resolver()
+    resolver = _resolver()
     try:
-        ans = resolver.query(lookup, dns.rdatatype.A)
+        ans = resolver.resolve(lookup, dns.rdatatype.A, search=True)
     except DNSException:
         return False
     if not ans:
@@ -1680,9 +1697,9 @@ def banned_domain(email):
 
     lookup = '%s.dbl.spamhaus.org' % (domain)
 
-    resolver = dns.resolver.Resolver()
+    resolver = _resolver()
     try:
-        ans = resolver.query(lookup, dns.rdatatype.A)
+        ans = resolver.resolve(lookup, dns.rdatatype.A, search=True)
     except DNSException:
         return False
     if not ans:
