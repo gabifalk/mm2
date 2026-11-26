@@ -42,12 +42,16 @@ from __future__ import print_function
 import os
 import sys
 import getopt
-import marshal
-import pickle
 
 # Required to get the right classes for unpickling
 import paths
+from Mailman import Storage
+from Mailman.Archiver.HyperArch import Article
 from Mailman.i18n import C_
+
+# The files are read and written through Mailman.Storage.  Their byte
+# strings are taken to be Latin-1 text, which keeps every byte as it is.
+CHARSET = 'iso-8859-1'
 
 PROGRAM = sys.argv[0]
 
@@ -79,14 +83,19 @@ def main():
     for filename in args:
         print('processing:', filename)
         fp = open(filename, 'rb')
-        d = marshal.load(fp)
+        data = fp.read()
         fp.close()
+        forms = Storage.ArchiveIndexForms()
+        d = Storage.loads_archive_index(data, CHARSET, 'article', forms)
         newd = {}
         for key, pckstr in d.items():
-            article = pickle.loads(pckstr)
-            newd[key] = pickle.dumps(article)
+            article = Article.__new__(Article)
+            article.__setstate__(Storage.loads_article(pckstr, CHARSET))
+            newd[key] = Storage.dumps_article(article.__getstate__(),
+                                              CHARSET)
+        data = Storage.dumps_archive_index(newd, CHARSET, 'article', forms)
         fp = open(filename + '.tmp', 'wb')
-        marshal.dump(newd, fp)
+        fp.write(data)
         fp.close()
         os.rename(filename, filename + '.bak')
         os.rename(filename + '.tmp', filename)
