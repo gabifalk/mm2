@@ -479,7 +479,7 @@ class DiscardTest(DeliveryBase):
         data = os.path.join(env.VAR, 'data')
         return sorted(f for f in os.listdir(data)
                       if f.startswith('heldmsg-test-') and
-                      f.endswith('.pck'))
+                      f.endswith('.txt'))
 
     def hold_post(self, sender='stranger@example.org'):
         # A non-member post is held; the sender and the owner are told.

@@ -498,7 +498,7 @@ class ConfirmOtherRequestsTest(CGIBase):
 
     def held_files(self):
         import glob
-        return glob.glob(os.path.join(env.VAR, 'data', 'heldmsg-test-*.pck'))
+        return glob.glob(os.path.join(env.VAR, 'data', 'heldmsg-test-*.txt'))
 
     def test_held_message_prompt_and_cancel(self):
         cookie = self.held_message()

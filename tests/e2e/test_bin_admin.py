@@ -1331,17 +1331,17 @@ class QueueToolsTest(AdminBase):
         self.post_nonmember('test', 'one@example.com')
         self.post_nonmember('test', 'two@example.com')
         held = self.held_files()
-        self.assertEqual(sorted(h for h in held if h.endswith('.pck')),
-                         ['heldmsg-test-1.pck', 'heldmsg-test-2.pck'])
+        self.assertEqual(sorted(h for h in held if h.endswith('.txt')),
+                         ['heldmsg-test-1.txt', 'heldmsg-test-2.txt'])
         self.smtp.clear()
         paths = [os.path.join(env.VAR, 'data', h) for h in held
-                 if h.endswith('.pck')]
+                 if h.endswith('.txt')]
         # Held messages are discarded by naming their files.
         res = self.run_ok('discard', paths[0])
         self.assertEqual(res.out, u'Discarded held msg #1 for list test\n')
         self.assertEqual(sorted(h for h in self.held_files()
-                                if h.endswith('.pck')),
-                         ['heldmsg-test-2.pck'])
+                                if h.endswith('.txt')),
+                         ['heldmsg-test-2.txt'])
         res = self.run_ok('discard', '-q', paths[1])
         self.assertEqual(res.out, u'')
         self.assertEqual(self.held_files(), [])
@@ -1357,7 +1357,7 @@ class QueueToolsTest(AdminBase):
         self.assertEqual(self.run_ok('discard').out, u'Nothing to do.\n')
         self.allow_errors = True
         res = self.run_bin('discard', os.path.join(
-            env.VAR, 'data', 'heldmsg-test-9.pck'))
+            env.VAR, 'data', 'heldmsg-test-9.txt'))
         self.assertNotEqual(res.rc, 0)
         self.assertTrue(res.err.rstrip().endswith(u'KeyError: 9'), res.err)
         res = self.run_bin('discard', '-h')

@@ -11,7 +11,7 @@ mail from a non-member to the list, and a subscription by mail to a list
 that needs approval (policy 2).  An unsubscription request comes from the
 options CGI of a list with unsubscribe_policy 1.  The pages are then used as
 a browser does (``AdminBase.post_form`` posts back the pairs of the parsed
-form).  What happened is read from the files: var/data/heldmsg-*.pck, the
+form).  What happened is read from the files: var/data/heldmsg-*.txt, the
 request database (bin/dumpdb on request.pck), var/spam, the members, the
 list configuration and the mail sent.
 
@@ -101,7 +101,7 @@ class AdminDBBase(AdminBase):
                         '%r is on the page' % needle)
 
     def held_files(self, listname='test'):
-        pat = os.path.join(env.VAR, 'data', 'heldmsg-%s-*.pck' % listname)
+        pat = os.path.join(env.VAR, 'data', 'heldmsg-%s-*.txt' % listname)
         return [os.path.basename(f) for f in sorted(glob.glob(pat))]
 
     def requests(self, listname='test'):
@@ -177,7 +177,7 @@ class PostActionsTest(AdminDBBase):
         self.assert_text('Database Updated...', res)
         self.assert_page_golden('other_admindb_posts_done', res)
         # Only the deferred message is still held.
-        self.assertEqual(self.held_files(), ['heldmsg-test-4.pck'])
+        self.assertEqual(self.held_files(), ['heldmsg-test-4.txt'])
         self.assertEqual(self.requests().count('heldmsg-test-'), 1)
         msgs = self.sent()
         self.assertEqual(len(msgs), 2, [m.rcpttos for m in msgs])
