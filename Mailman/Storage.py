@@ -170,6 +170,18 @@ class Instance:
             self.state = names
 
 
+class Unicode(str):
+    """A str to be pickled as a Python 2 unicode, lone surrogates included.
+
+    A plain str with surrogates is refused, since a surrogate normally
+    stands for an undecodable byte (surrogateescape).  But Python 2
+    unicode can hold lone surrogates (Utils.canonstr('&#55357;')); wrap
+    such text in Unicode to write it as cPickle did.  Not for marshal.
+    """
+
+    __slots__ = ()
+
+
 class _Global:
     # find_class's stand-in for a whitelisted class: INST, OBJ and REDUCE
     # call it; not a type, so NEWOBJ refuses it.
@@ -236,7 +248,7 @@ def _py2_key(key):
     return key
 
 
-_SCALARS = frozenset([type(None), bool, int, float, bytes, str])
+_SCALARS = frozenset([type(None), bool, int, float, bytes, str, Unicode])
 
 
 class _Frame:
@@ -308,6 +320,9 @@ class _Walker:
     def enter(self, value):
         t = type(value)
         if t in _SCALARS:
+            if t is Unicode and not self.instances:
+                self.fail(TypeError, 'cannot store a Unicode in marshal '
+                          'data')
             self.scalar(value, t)
             return
         oid = id(value)
@@ -631,14 +646,17 @@ class _Pickler(_Walker):
                 buf += value
             if shared:
                 self.put(value, self.bytes_memo)
-        elif t is str:
+        elif t is str or t is Unicode:
             shared = len(value) >= _MIN_SHARED
             if shared:
                 index = self.str_memo.get(value)
                 if index is not None:
                     self.get(index)
                     return
-            data = self.check_str(value)
+            if t is Unicode:
+                data = value.encode('utf-8', 'surrogatepass')
+            else:
+                data = self.check_str(value)
             if self.binary:
                 buf += b'X' + _pack_I(len(data))
                 buf += data
@@ -757,8 +775,8 @@ class _Pickler(_Walker):
 def dumps_pickle(value, protocol):
     """Return the raw value pickled for Python 2 at protocol 0 or 1.
 
-    Only the exact raw-form types are accepted (no subclasses).
-    Raises ValueError for a value that contains itself, is
+    Only the exact raw-form types are accepted (no subclasses except
+    Unicode).  Raises ValueError for a value that contains itself, is
     too deep, has a too large int or dict keys that Python 2 would merge
     (b'a' and 'a'); TypeError for other types, a str with surrogates,
     or an Instance outside WHITELIST or with a bad state.
@@ -1799,3 +1817,733 @@ def _make_boundary(text):
         b = boundary + b'.' + str(counter).encode('ascii')
         counter += 1
     return b
+
+
+# =====================================================================
+# List configuration: config.pck and config.db
+#
+# A list is the dict of its public attributes, pickled at protocol 1
+# (config.pck) or, before 2.1a3, marshalled (config.db).  Whether a
+# string is str or unicode matters to Python 2 code (members values vs
+# the int 0, passwords, subject_prefix and usernames from the web), so
+# each string is converted by the rule CONFIG_SCHEMA gives its attribute.
+
+__all__ += ['ASCII', 'CONFIG_SCHEMA', 'ConfigForms', 'DEFAULT_RULE',
+            'NAME', 'PREFIX', 'TEXT', 'ConfigRule', 'Unicode',
+            'config_charset',
+            'dump_config', 'dumps_config', 'load_config', 'loads_config']
+
+# 2.1.39 nests no deeper than 4; keeps the recursive conversion far from
+# the recursion limit.
+_CONFIG_DEPTH = 100
+
+# Romanian and Russian text is UTF-8 from this data_version (2.1.19) on.
+_RECODED_BEFORE = 108
+_OLD_CHARSETS = {'ro': 'iso-8859-2', 'ru': 'koi8-r'}
+
+
+def config_charset(language):
+    """Return the charset of a list's text for its preferred language.
+
+    ISO-8859-1 stands for US-ASCII, as in Utils.canonstr() (browsers of
+    English lists send 8-bit text in it); an unknown language or codec
+    gives US-ASCII.
+    """
+    from Mailman import mm_cfg
+    try:
+        charset = mm_cfg.LC_DESCRIPTIONS[language][1]
+        codecs.lookup(charset)
+    except (KeyError, IndexError, TypeError, LookupError):
+        return 'us-ascii'
+    if charset == 'us-ascii':
+        return 'iso-8859-1'
+    return charset
+
+
+def _has_surrogates(s):
+    try:
+        s.encode('utf-8')
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _encode_text(s, charset):
+    # A character charset lacks becomes an XML character reference, as
+    # a browser sends it.
+    try:
+        return s.encode(charset, 'surrogateescape')
+    except UnicodeEncodeError:
+        pass
+    out = []
+    for c in s:
+        try:
+            out.append(c.encode(charset, 'surrogateescape'))
+        except UnicodeEncodeError:
+            out.append(b'&#%d;' % ord(c))
+    return b''.join(out)
+
+
+class _StrRule:
+    """How the strings in one kind of place are read and written."""
+
+    # Keep the form a value was read in while it is unchanged, even when
+    # it is the rule's own form.
+    remember = False
+
+    def __init__(self, name, ascii=False):
+        self.name = name
+        self.ascii = ascii
+
+    def __repr__(self):
+        return self.name
+
+    def decode(self, raw, ctx):
+        if type(raw) is str:
+            return raw
+        if self.ascii:
+            return raw.decode('ascii', 'surrogateescape')
+        return raw.decode(ctx.charset, 'surrogateescape')
+
+    def unicode(self, s, ctx):
+        return False
+
+    def encode(self, s, ctx):
+        if self.unicode(s, ctx):
+            if not _has_surrogates(s):
+                return s
+            if _OTHER_SURROGATE.search(s):
+                # Utils.canonstr('&#55357;') gives such unicode.
+                return Unicode(s)
+        return _encode_text(s, ctx.charset)
+
+
+# A surrogate that surrogateescape does not make.
+_OTHER_SURROGATE = re.compile('[\ud800-\udc7f\udd00-\udfff]')
+
+
+class _AsciiRule(_StrRule):
+    def encode(self, s, ctx):
+        try:
+            return s.encode('ascii', 'surrogateescape')
+        except UnicodeEncodeError:
+            raise ValueError('%s is not ASCII with surrogate escapes for '
+                             'the other bytes' % _short(s)) from None
+
+
+class _NameRule(_StrRule):
+    # The web stores names as unicode (Utils.canonstr()).
+    def unicode(self, s, ctx):
+        return True
+
+
+class _PrefixRule(_StrRule):
+    # Unicode once set through the web; InitVars()'s default is a byte
+    # string, and stays one after real_name changes.
+    remember = True
+
+    def unicode(self, s, ctx):
+        return s != ctx.default_prefix
+
+
+class _NonAsciiUnicodeRule(_StrRule):
+    # The Privacy page stores header filter patterns as unicode.
+    def unicode(self, s, ctx):
+        return not s.isascii()
+
+
+class ConfigRule:
+    """The rules for an attribute's strings: keys applies to the keys of
+    a top-level dict only, value to everything else."""
+
+    def __init__(self, value, keys=None):
+        self.value = value
+        self.keys = keys or value
+
+    def __repr__(self):
+        if self.keys is self.value:
+            return 'ConfigRule(%r)' % (self.value,)
+        return 'ConfigRule(%r, keys=%r)' % (self.value, self.keys)
+
+
+_TEXT = _StrRule('TEXT')
+_ASCII = _AsciiRule('ASCII', ascii=True)
+_NAME = _NameRule('NAME')
+_PREFIX = _PrefixRule('PREFIX')
+_PATTERN = _NonAsciiUnicodeRule('PATTERN')
+
+# Text in the charset of the list's language (config_charset()).
+TEXT = ConfigRule(_TEXT)
+# Byte strings Python 2 code needs as str (addresses, passwords, codes),
+# held as ASCII with surrogate escapes for the other bytes; anything
+# else is refused with ValueError, so a new value typed by a user must
+# first be made the bytes Python 2 would have stored.
+ASCII = ConfigRule(_ASCII)
+# Numbers, bools and None need no rule.
+PLAIN = TEXT
+BY_ADDRESS = ASCII
+BY_ADDRESS_TEXT = ConfigRule(_TEXT, keys=_ASCII)
+# usernames: unicode from the web; byte strings (bin/add_members) are
+# text in the list's charset.
+NAME = ConfigRule(_NAME, keys=_ASCII)
+PREFIX = ConfigRule(_PREFIX)
+PATTERN = ConfigRule(_PATTERN)
+# For attributes not in CONFIG_SCHEMA (a site's extend.py can add any).
+DEFAULT_RULE = TEXT
+
+# Every attribute that 2.1.39 stores, with the rule for its strings.
+CONFIG_SCHEMA = {
+    # MailList.InitVars()
+    'accept_these_nonmembers': ASCII,       # addresses, ^regexps, @lists
+    'acceptable_aliases': ASCII,            # addresses and regexps, lines
+    'admin_immed_notify': PLAIN,
+    'admin_member_chunksize': PLAIN,
+    'admin_notify_mchanges': PLAIN,
+    'administrivia': PLAIN,
+    'advertised': PLAIN,
+    'anonymous_list': PLAIN,
+    'available_languages': ASCII,           # language codes
+    'ban_list': ASCII,                      # addresses, ^regexps
+    'bounce_matching_headers': TEXT,        # header: regexp lines
+    'collapse_alternatives': PLAIN,
+    'convert_html_to_plaintext': PLAIN,
+    'created_at': PLAIN,
+    'data_version': PLAIN,
+    'default_member_moderation': PLAIN,
+    'description': TEXT,
+    'discard_these_nonmembers': ASCII,
+    'dmarc_moderation_action': PLAIN,
+    'dmarc_moderation_addresses': ASCII,
+    'dmarc_moderation_notice': TEXT,
+    'dmarc_none_moderation_action': PLAIN,
+    'dmarc_quarantine_moderation_action': PLAIN,
+    'dmarc_wrapped_message_text': TEXT,
+    'drop_cc': PLAIN,
+    'emergency': PLAIN,
+    'encode_ascii_prefixes': PLAIN,
+    'equivalent_domains': ASCII,            # domains, lines and commas
+    'filter_action': PLAIN,
+    'filter_content': PLAIN,
+    'filter_filename_extensions': ASCII,
+    'filter_mime_types': ASCII,
+    'first_strip_reply_to': PLAIN,
+    'forward_auto_discards': PLAIN,
+    'from_is_list': PLAIN,
+    'generic_nonmember_action': PLAIN,
+    'goodbye_msg': TEXT,
+    'header_filter_rules': PATTERN,         # [(regexp lines, action, bool)]
+    'hold_and_cmd_autoresponses': BY_ADDRESS,   # {addr: ((y, m, d), n)}
+    'hold_these_nonmembers': ASCII,
+    'host_name': ASCII,
+    'include_list_post_header': PLAIN,
+    'include_rfc2369_headers': PLAIN,
+    'include_sender_header': PLAIN,
+    'info': TEXT,
+    'language': BY_ADDRESS,                 # {addr: language code}
+    'last_post_time': PLAIN,
+    'max_days_to_hold': PLAIN,
+    'max_message_size': PLAIN,
+    'max_num_recipients': PLAIN,
+    'member_moderation_action': PLAIN,
+    'member_moderation_notice': TEXT,
+    'member_verbosity_interval': PLAIN,
+    'member_verbosity_threshold': PLAIN,
+    'members': BY_ADDRESS,                  # {addr: 0 or case-kept addr}
+    'moderator': ASCII,
+    'msg_footer': TEXT,
+    'msg_header': TEXT,
+    'new_member_options': PLAIN,
+    'nondigestable': PLAIN,
+    'nonmember_rejection_notice': TEXT,
+    'obscure_addresses': PLAIN,
+    'owner': ASCII,
+    'pass_filename_extensions': ASCII,
+    'pass_mime_types': ASCII,
+    'password': ASCII,                      # SHA-1 hex digest (or crypt)
+    'passwords': BY_ADDRESS,                # {addr: password as typed}
+    'personalize': PLAIN,
+    'post_id': PLAIN,
+    'preferred_language': ASCII,
+    'private_roster': PLAIN,
+    'real_name': ASCII,                     # the list name, case changed
+    'regular_exclude_ignore': PLAIN,
+    'regular_exclude_lists': ASCII,
+    'regular_include_lists': ASCII,
+    'reject_these_nonmembers': ASCII,
+    'reply_goes_to_list': PLAIN,
+    'reply_to_address': ASCII,
+    'require_explicit_destination': PLAIN,
+    'respond_to_post_requests': PLAIN,
+    'scrub_nondigest': PLAIN,
+    'send_goodbye_msg': PLAIN,
+    'send_reminders': PLAIN,
+    'send_welcome_msg': PLAIN,
+    'subject_prefix': PREFIX,
+    'subscribe_auto_approval': ASCII,
+    'subscribe_policy': PLAIN,
+    'umbrella_list': PLAIN,
+    'umbrella_member_suffix': ASCII,
+    'unsubscribe_policy': PLAIN,
+    'user_options': BY_ADDRESS,             # {addr: int}
+    'usernames': NAME,                      # {addr: name}
+    'volume': PLAIN,
+    'web_page_url': ASCII,
+    'welcome_msg': TEXT,
+    # Archiver.InitVars()
+    'archive': PLAIN,
+    'archive_private': PLAIN,
+    'archive_volume_frequency': PLAIN,
+    # Autoresponder.InitVars()
+    'admin_responses': BY_ADDRESS,          # {addr: (date, count)}
+    'autorespond_admin': PLAIN,
+    'autorespond_postings': PLAIN,
+    'autorespond_requests': PLAIN,
+    'autoresponse_admin_text': TEXT,
+    'autoresponse_graceperiod': PLAIN,
+    'autoresponse_postings_text': TEXT,
+    'autoresponse_request_text': TEXT,
+    'postings_responses': BY_ADDRESS,
+    'request_responses': BY_ADDRESS,
+    # Bouncer.InitVars()
+    'bounce_info': BY_ADDRESS,              # {addr: _BounceInfo}
+    'bounce_info_stale_after': PLAIN,
+    'bounce_notify_owner_on_bounce_increment': PLAIN,
+    'bounce_notify_owner_on_disable': PLAIN,
+    'bounce_notify_owner_on_removal': PLAIN,
+    'bounce_processing': PLAIN,
+    'bounce_score_threshold': PLAIN,
+    'bounce_unrecognized_goes_to_list_owner': PLAIN,
+    'bounce_you_are_disabled_warnings': PLAIN,
+    'bounce_you_are_disabled_warnings_interval': PLAIN,
+    'delivery_status': BY_ADDRESS,          # {addr: (status, time)}
+    # Digester.InitVars()
+    'digest_footer': TEXT,
+    'digest_header': TEXT,
+    'digest_is_default': PLAIN,
+    'digest_last_sent_at': PLAIN,
+    'digest_members': BY_ADDRESS,           # as members
+    'digest_send_periodic': PLAIN,
+    'digest_size_threshhold': PLAIN,
+    'digest_volume_frequency': PLAIN,
+    'digestable': PLAIN,
+    'mime_is_default_digest': PLAIN,
+    'next_digest_number': PLAIN,
+    'one_last_digest': BY_ADDRESS,          # as members
+    # GatewayManager.InitVars()
+    'gateway_to_mail': PLAIN,
+    'gateway_to_news': PLAIN,
+    'linked_newsgroup': ASCII,
+    'news_moderation': PLAIN,
+    'news_prefix_subject_too': PLAIN,
+    'nntp_host': ASCII,
+    # HTMLFormatter, Deliverer, ListAdmin: nothing stored
+    # ListAdmin.InitVars()
+    'next_request_id': PLAIN,
+    # SecurityManager.InitVars()
+    'mod_password': ASCII,                  # hex digest or None
+    'post_password': ASCII,                 # hex digest or None
+    # TopicMgr.InitVars()
+    'topics': TEXT,                         # [(name, regexp, desc, bool)]
+    'topics_bodylines_limit': PLAIN,
+    'topics_enabled': PLAIN,
+    'topics_userinterest': BY_ADDRESS_TEXT,     # {addr: [topic name]}
+    # Set outside InitVars()
+    'next_post_number': PLAIN,              # Archiver (HyperArch)
+    'usenet_watermark': PLAIN,              # cron/gate_news
+    'useropts_version': PLAIN,              # versions.py
+}
+
+
+class ConfigForms:
+    """The raw values (or dict items) load_config() read that their rule
+    would not write back identically.
+
+    dump_config() writes such a raw value again while it still reads
+    as the value being written, so loading and saving a list changes
+    nothing Python 2 can see.
+    """
+
+    def __init__(self):
+        self.attributes = {}    # name -> raw value
+        self.items = {}         # name -> {key: (raw key, raw value)}
+
+    def __repr__(self):
+        return '<ConfigForms of %d attributes and %d items>' % (
+            len(self.attributes), sum(map(len, self.items.values())))
+
+
+class _Context:
+    def __init__(self, language, attributes):
+        from Mailman import mm_cfg
+        self.charset = config_charset(language)
+        try:
+            self.default_prefix = mm_cfg.DEFAULT_SUBJECT_PREFIX % attributes
+        except (KeyError, TypeError, ValueError):
+            self.default_prefix = None
+        self.exact = True
+        # By (id, rule), each keeping its string alive: a string a pickle
+        # refers to many times is converted once, so memory stays
+        # proportional to the file.
+        self.decoded = {}
+        self.encoded = {}
+
+
+_BOUNCE_INFO = ('Mailman.Bouncer', '_BounceInfo')
+
+
+def _bounce_info_class():
+    from Mailman.Bouncer import _BounceInfo
+    return _BounceInfo
+
+
+def _decode(raw, rule, ctx, memo, depth):
+    # Clears ctx.exact when a string would not be written back as read.
+    t = type(raw)
+    if t is bytes or t is str:
+        key = (id(raw), rule)
+        seen = ctx.decoded.get(key)
+        if seen is None:
+            # [raw, text, round-trips exactly (None: not checked yet)]
+            seen = ctx.decoded[key] = [raw, rule.decode(raw, ctx), None]
+        text = seen[1]
+        if ctx.exact:
+            if seen[2] is None:
+                seen[2] = True
+                try:
+                    back = rule.encode(text, ctx)
+                except ValueError:
+                    seen[2] = False
+                else:
+                    if type(back) is Unicode:
+                        back = str(back)
+                    if type(back) is not t or back != raw:
+                        seen[2] = False
+            ctx.exact = seen[2]
+        return text
+    if t is Instance and (raw.module, raw.name) != _BOUNCE_INFO:
+        return raw
+    if t not in (list, tuple, dict, Instance):
+        return raw
+    key = (id(raw), rule)
+    if key in memo:
+        value, exact = memo[key]
+        ctx.exact = ctx.exact and exact
+        return value
+    if depth >= _CONFIG_DEPTH:
+        raise CorruptDataError('configuration value nested deeper than %d '
+                               'levels' % _CONFIG_DEPTH)
+    outer, ctx.exact = ctx.exact, True
+    depth += 1
+    if t is list:
+        value = [_decode(x, rule, ctx, memo, depth) for x in raw]
+    elif t is tuple:
+        value = tuple([_decode(x, rule, ctx, memo, depth) for x in raw])
+    elif t is dict:
+        value = {}
+        for k, v in raw.items():
+            value[_decode(k, rule, ctx, memo, depth)] = _decode(
+                v, rule, ctx, memo, depth)
+        if len(value) < len(raw):
+            raise CorruptDataError('dict with keys that read as the same '
+                                   'text: %s' % _short(raw))
+    elif type(raw.state) is dict:
+        cls = _bounce_info_class()
+        value = cls.__new__(cls)
+        for k, v in raw.state.items():
+            setattr(value, k, _decode(v, rule, ctx, memo, depth))
+    else:
+        value = raw
+    memo[key] = value, ctx.exact
+    ctx.exact = outer and ctx.exact
+    return value
+
+
+def _encode(value, rule, ctx, memo, depth, where):
+    t = type(value)
+    if t is str:
+        key = (id(value), rule)
+        seen = ctx.encoded.get(key)
+        if seen is not None:
+            return seen[1]
+        try:
+            raw = rule.encode(value, ctx)
+        except ValueError as e:
+            raise ValueError('cannot store %s: %s' % (where, e)) from None
+        ctx.encoded[key] = (value, raw)
+        return raw
+    if t in _SCALARS or t is Instance:
+        return value
+    key = (id(value), rule)
+    if key in memo:
+        return memo[key]
+    if depth >= _CONFIG_DEPTH:
+        raise ValueError('value of %s nested deeper than %d levels'
+                         % (where, _CONFIG_DEPTH))
+    depth += 1
+    if t is list:
+        raw = [_encode(x, rule, ctx, memo, depth, where) for x in value]
+    elif t is tuple:
+        raw = tuple([_encode(x, rule, ctx, memo, depth, where)
+                     for x in value])
+    elif t is dict:
+        raw = {}
+        for k, v in value.items():
+            raw[_encode(k, rule, ctx, memo, depth, where)] = _encode(
+                v, rule, ctx, memo, depth, where)
+        if len(raw) < len(value):
+            raise ValueError('dict in %s with keys that are stored as the '
+                             'same string' % where)
+    elif t is _bounce_info_class():
+        state = {}
+        for k, v in vars(value).items():
+            state[k] = _encode(v, rule, ctx, memo, depth, where)
+        raw = Instance(_BOUNCE_INFO[0], _BOUNCE_INFO[1], state)
+    else:
+        raise TypeError('cannot store a %s in the list configuration (in %s)'
+                        % (t.__name__, where))
+    memo[key] = raw
+    return raw
+
+
+def _as_read(raw, memo):
+    # A raw value as read, ready to be written again (see Unicode).
+    t = type(raw)
+    if t is str:
+        return Unicode(raw) if _has_surrogates(raw) else raw
+    if t not in (list, tuple, dict, Instance):
+        return raw
+    if id(raw) in memo:
+        return memo[id(raw)]
+    if t is list:
+        value = [_as_read(x, memo) for x in raw]
+    elif t is tuple:
+        value = tuple([_as_read(x, memo) for x in raw])
+    elif t is dict:
+        value = {_as_read(k, memo): _as_read(v, memo)
+                 for k, v in raw.items()}
+    elif type(raw.state) is dict:
+        value = Instance(raw.module, raw.name,
+                         {k: _as_read(v, memo) for k, v in raw.state.items()})
+    else:
+        value = raw
+    memo[id(raw)] = value
+    return value
+
+
+def _same(a, b, depth=0):
+    # Equal with the same types throughout (1, 1.0 and True differ).
+    t = type(a)
+    if t is not type(b):
+        return False
+    if a is b:
+        return True
+    if depth > _CONFIG_DEPTH:
+        return False
+    if t is float:
+        return a == b or (a != a and b != b)
+    if t is list or t is tuple:
+        return len(a) == len(b) and all(
+            _same(x, y, depth + 1) for x, y in zip(a, b))
+    if t is dict:
+        if len(a) != len(b):
+            return False
+        if {(type(k), k) for k in a} != {(type(k), k) for k in b}:
+            return False
+        return all(_same(v, b[k], depth + 1) for k, v in a.items())
+    if t is _bounce_info_class():
+        return _same(vars(a), vars(b), depth + 1)
+    return a == b
+
+
+def _py2_recode(v, f, t, seen):
+    # 2.1.39 versions.py's recode() on a raw value: the new value, or
+    # None if nothing changed.
+    if type(v) is bytes:
+        try:
+            u = v.decode(f)
+        except UnicodeDecodeError:
+            return None
+        try:
+            v.decode(t)
+        except UnicodeDecodeError:
+            return u.encode(t, 'replace')
+        return None
+    if type(v) not in (list, tuple, dict):
+        return None
+    if id(v) in seen:
+        return seen[id(v)]
+    changed = False
+    if type(v) is list:
+        for i in range(len(v)):
+            nv = _py2_recode(v[i], f, t, seen)
+            if nv:
+                changed = True
+                v[i] = nv
+        result = changed and v or None
+    elif type(v) is tuple:
+        items = []
+        for x in v:
+            nv = _py2_recode(x, f, t, seen)
+            if nv:
+                changed = True
+                items.append(nv)
+            else:
+                items.append(x)
+        result = changed and tuple(items) or None
+    else:
+        for k, ov in list(v.items()):
+            nv = _py2_recode(ov, f, t, seen)
+            if nv:
+                changed = True
+                v[k] = nv
+        result = changed and v or None
+    seen[id(v)] = result
+    return result
+
+
+def _ascii_name(raw):
+    if type(raw) is bytes:
+        return raw.decode('ascii', 'surrogateescape')
+    if type(raw) is str:
+        return raw
+    return None
+
+
+def loads_config(data, marshalled=False, forms=None):
+    """As load_config(), from the bytes data."""
+    raw = loads_marshal(data) if marshalled else loads_pickle(data)
+    if type(raw) is not dict:
+        # The words that MailList.Load() has always logged for this.
+        raise CorruptDataError('Load() expected to return a dictionary')
+    from Mailman import mm_cfg
+    names = {}
+    for name in raw:
+        text = _ascii_name(name)
+        if text is None or not text.isascii():
+            raise CorruptDataError('attribute name %s is not an ASCII '
+                                   'string' % _short(name))
+        if text in names:
+            raise CorruptDataError('attribute %s stored twice' % text)
+        names[text] = name
+    language = None
+    if 'preferred_language' in names:
+        language = _ascii_name(raw[names['preferred_language']])
+    if language is None:
+        language = mm_cfg.DEFAULT_SERVER_LANGUAGE
+    version = raw.get(names.get('data_version'))
+    if (type(version) is int and version < _RECODED_BEFORE
+            and language in _OLD_CHARSETS):
+        from Mailman import Utils
+        if Utils.GetCharSet(language) == 'utf-8':
+            seen = {}
+            for name in raw:
+                nv = _py2_recode(raw[name], _OLD_CHARSETS[language],
+                                 'utf-8', seen)
+                if nv:
+                    raw[name] = nv
+    real_name = None
+    if 'real_name' in names:
+        real_name = _ascii_name(raw[names['real_name']])
+    ctx = _Context(language, {'real_name': real_name})
+    if forms is not None:
+        forms.attributes.clear()
+        forms.items.clear()
+    memo = {}
+    config = {}
+    for text, name in names.items():
+        rawvalue = raw[name]
+        rule = CONFIG_SCHEMA.get(text, DEFAULT_RULE)
+        if type(rawvalue) is dict:
+            value = {}
+            for k, v in rawvalue.items():
+                ctx.exact = True
+                key = _decode(k, rule.keys, ctx, memo, 1)
+                value[key] = _decode(v, rule.value, ctx, memo, 1)
+                if not ctx.exact and forms is not None:
+                    forms.items.setdefault(text, {})[key] = (k, v)
+            if len(value) < len(rawvalue):
+                raise CorruptDataError('keys of %s that read as the same '
+                                       'text' % text)
+        else:
+            ctx.exact = True
+            value = _decode(rawvalue, rule.value, ctx, memo, 0)
+            if (not ctx.exact or rule.value.remember) and forms is not None:
+                forms.attributes[text] = rawvalue
+        config[text] = value
+    return config
+
+
+def load_config(fp, marshalled=False, forms=None):
+    """Read a list's config.pck (or, with marshalled true, its config.db)
+    from the binary file fp and return its attributes as a dict.
+
+    Byte strings are decoded with surrogateescape by the rule of their
+    attribute in CONFIG_SCHEMA; unicode is taken as it is.  _BounceInfo
+    instances become Mailman.Bouncer._BounceInfo objects.  Russian and
+    Romanian lists older than data_version 108 are recoded to UTF-8
+    first, exactly as 2.1.39's versions.py does (2.1.39 never recoded
+    Chinese and Catalan, so neither does this).  forms, a ConfigForms,
+    is filled for dump_config().  Raises CorruptDataError.
+    """
+    return loads_config(fp.read(), marshalled, forms)
+
+
+def dumps_config(config, forms=None):
+    """Return the attributes of a list as the bytes of a config.pck
+    (protocol 1) that 2.1.39 on Python 2.7 loads as it stores them.
+
+    Each str is written by its rule in CONFIG_SCHEMA, in the charset of
+    the current preferred_language; a value that forms (from
+    load_config()) recorded is written as read while unchanged.
+    Raises TypeError for values that cannot be stored and ValueError
+    for bad ASCII-rule strings, merged keys and too deep nesting.
+    """
+    language = config.get('preferred_language')
+    if type(language) is not str:
+        from Mailman import mm_cfg
+        language = mm_cfg.DEFAULT_SERVER_LANGUAGE
+    ctx = _Context(language, config)
+    raw = {}
+    memo = {}
+    read = {}
+    for name, value in config.items():
+        if type(name) is not str or not name.isascii():
+            raise TypeError('attribute name %s is not an ASCII str'
+                            % _short(name))
+        rule = CONFIG_SCHEMA.get(name, DEFAULT_RULE)
+        where = 'attribute %s' % name
+        kept = items = _NOTHING
+        if forms is not None:
+            kept = forms.attributes.get(name, _NOTHING)
+            items = forms.items.get(name, {})
+        if kept is not _NOTHING and _same(
+                _decode(kept, rule.value, ctx, {}, 0), value):
+            rawvalue = _as_read(kept, read)
+        elif type(value) is dict:
+            rawvalue = {}
+            for k, v in value.items():
+                item = None if items is _NOTHING else items.get(k)
+                if item is not None and _same(
+                        _decode(item[0], rule.keys, ctx, {}, 1), k) \
+                        and _same(_decode(item[1], rule.value, ctx, {}, 1),
+                                  v):
+                    rk, rv = _as_read(item[0], read), _as_read(item[1], read)
+                else:
+                    item_where = '%s, key %s' % (where, _short(k))
+                    rk = _encode(k, rule.keys, ctx, memo, 1, item_where)
+                    rv = _encode(v, rule.value, ctx, memo, 1, item_where)
+                rawvalue[rk] = rv
+            if len(rawvalue) < len(value):
+                raise ValueError('keys of %s that are stored as the same '
+                                 'string' % where)
+        else:
+            rawvalue = _encode(value, rule.value, ctx, memo, 0, where)
+        raw[name.encode('ascii')] = rawvalue
+    return dumps_pickle(raw, 1)
+
+
+_NOTHING = object()
+
+
+def dump_config(config, fp, forms=None):
+    fp.write(dumps_config(config, forms))

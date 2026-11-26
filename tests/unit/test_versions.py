@@ -12,7 +12,9 @@ them: Mailman 1.0 (mailman-1.0.tar.gz from ftp.gnu.org, the oldest
 release there; its versions.py already converted the 1.0b5 and older
 attributes tested here), 2.0.13 and the 2.1 releases in this
 repository's history.  Nothing is unpickled, so the stored values are
-built here (as native strings, or bytes in an old charset).
+built here (as native strings); the tests of the recoding of old
+charsets make them as Load() does, from byte strings that they pickle
+in the old charset.
 
 Some 1.x conversions run in an order that loses data or fails; those
 are in tests/KNOWN-BUGS ("versions.py ...") with an expectedFailure test
@@ -382,57 +384,64 @@ class UpdateOldVarsTest(VersionsTestCase):
         from Mailman import Utils
         charset = Utils.GetCharSet('ru')
         self.assertNotEqual(charset, 'koi8-r')
-        mlist = self.update(self.old_state('ru', 107, 'koi8-r', RU_TEXTS))
-        self.check_texts(mlist, charset, RU_TEXTS)
+        state, forms = self.old_state('ru', 107, 'koi8-r', RU_TEXTS)
+        mlist = self.update(state)
+        self.check_texts(mlist, forms, charset, RU_TEXTS)
         # From data_version 108 on the strings are left as they are.
-        mlist = self.update(self.old_state('ru', 108, 'koi8-r', RU_TEXTS),
-                            name='v108')
-        self.check_texts(mlist, 'koi8-r', RU_TEXTS)
+        state, forms = self.old_state('ru', 108, 'koi8-r', RU_TEXTS)
+        mlist = self.update(state, name='v108')
+        self.check_texts(mlist, forms, 'koi8-r', RU_TEXTS)
         # Only Russian and Romanian lists are recoded.
-        mlist = self.update(self.old_state('en', 107, 'koi8-r', RU_TEXTS),
-                            name='en')
-        self.check_texts(mlist, 'koi8-r', RU_TEXTS)
+        state, forms = self.old_state('en', 107, 'koi8-r', RU_TEXTS)
+        mlist = self.update(state, name='en')
+        self.check_texts(mlist, forms, 'koi8-r', RU_TEXTS)
 
     def test_ro_recode_below_108(self):
         # Romanian was ISO-8859-2 until 2.1.18.
         from Mailman import Utils
         charset = Utils.GetCharSet('ro')
         self.assertNotEqual(charset, 'iso-8859-2')
-        mlist = self.update(self.old_state('ro', 107, 'iso-8859-2',
-                                           RO_TEXTS))
-        self.check_texts(mlist, charset, RO_TEXTS)
-        mlist = self.update(self.old_state('ro', 108, 'iso-8859-2',
-                                           RO_TEXTS), name='v108')
-        self.check_texts(mlist, 'iso-8859-2', RO_TEXTS)
+        state, forms = self.old_state('ro', 107, 'iso-8859-2', RO_TEXTS)
+        mlist = self.update(state)
+        self.check_texts(mlist, forms, charset, RO_TEXTS)
+        state, forms = self.old_state('ro', 108, 'iso-8859-2', RO_TEXTS)
+        mlist = self.update(state, name='v108')
+        self.check_texts(mlist, forms, 'iso-8859-2', RO_TEXTS)
 
     def old_state(self, lang, version, charset, texts):
+        """The state that MailList.Load() reads from a config.pck in which
+        Python 2 stored ``texts`` as byte strings in ``charset``, and the
+        Storage.ConfigForms of it."""
+        from Mailman import Storage
         info, desc, name, topic = [to_bytes(t, charset) for t in texts]
-        return {
-            'data_version': version, 'preferred_language': lang,
-            'info': info, 'description': desc,
-            'members': {'member@example.org': 0},
-            'usernames': {'member@example.org': name},
-            'topics': [('bikes', 'bike', topic, 0)],
-            'subject_prefix': '[test] ',
+        stored = {
+            b'data_version': version, b'preferred_language': to_bytes(lang),
+            b'info': info, b'description': desc,
+            b'members': {b'member@example.org': 0},
+            b'usernames': {b'member@example.org': name},
+            b'topics': [(b'bikes', b'bike', topic, 0)],
+            b'subject_prefix': b'[test] ',
         }
+        forms = Storage.ConfigForms()
+        state = Storage.loads_config(Storage.dumps_pickle(stored, 1),
+                                     forms=forms)
+        return state, forms
 
-    def check_texts(self, mlist, charset, texts):
-        """The texts of old_state() read as ``texts`` in ``charset``.  They
-        are compared as bytes in ``charset``, so that they pass whether
-        they are stored as bytes in that charset (Python 2) or as text."""
-        def b(value):
-            return to_bytes(value, charset)
-        info, desc, name, topic = [b(t) for t in texts]
-        self.assertEqual(b(mlist.info), info)
-        self.assertEqual(b(mlist.description), desc)
-        self.assertEqual(
-            [(b(k), b(v)) for k, v in mlist.usernames.items()],
-            [(b'member@example.org', name)])
-        self.assertEqual([(b(n), b(p), b(d), e)
-                          for n, p, d, e in mlist.topics],
-                         [(b'bikes', b'bike', topic, 0)])
+    def check_texts(self, mlist, forms, charset, texts):
+        """The texts of old_state() are stored by MailList.Save() as
+        ``texts`` in ``charset``, the byte strings that Python 2 gets."""
+        from Mailman import Storage
+        attrs = dict((k, v) for k, v in mlist.__dict__.items()
+                     if not k.startswith('_') and not callable(v))
+        stored = Storage.loads_pickle(Storage.dumps_config(attrs, forms))
+        info, desc, name, topic = [to_bytes(t, charset) for t in texts]
+        self.assertEqual(stored[b'info'], info)
+        self.assertEqual(stored[b'description'], desc)
+        self.assertEqual(list(stored[b'usernames'].items()),
+                         [(b'member@example.org', name)])
+        self.assertEqual(stored[b'topics'], [(b'bikes', b'bike', topic, 0)])
         # ASCII is valid in both and stays.
-        self.assertEqual(b(mlist.subject_prefix), b'[test] ')
+        self.assertEqual(stored[b'subject_prefix'], b'[test] ')
 
 
 class NewVarsTest(VersionsTestCase):

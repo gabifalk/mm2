@@ -31,6 +31,7 @@ import tempfile
 import unittest
 
 from mmtest import env
+from unit.base import UnitTestCase
 
 OLDFMT = os.path.join(env.SRC, 'tests', 'fixtures', 'oldfmt')
 UPGRADE = os.path.join(env.SRC, 'tests', 'fixtures', 'upgrade')
@@ -2089,6 +2090,757 @@ json.dump(result, sys.stdout)
 '''
 
 
+# =====================================================================
+# List configuration: load_config() and dump_config()
+
+def config_fixtures():
+    """[(label, marshalled, data)] for every list configuration of the
+    fixtures that can be read: config.pck, config.pck.last, config.db
+    and config-good.pck.last."""
+    out = []
+    for label, kind, data in fixture_files():
+        base = label.rsplit('/', 1)[-1]
+        if label == CORRUPT:
+            continue
+        if base in ('config.pck', 'config.pck.last', 'config.db',
+                    'config-good.pck.last'):
+            out.append((label, kind == 'marshal', data))
+    # Written by 2.1.39 with lone surrogates in unicode values
+    # (tests/fixtures/py2/MANIFEST.txt).
+    with open(SURROGATES, 'rb') as fp:
+        out.append(('py2/config-surrogates.pck', False, fp.read()))
+    return out
+
+
+SURROGATES = os.path.join(env.SRC, 'tests', 'fixtures', 'py2',
+                          'config-surrogates.pck')
+
+
+def config_typed(value):
+    """typed() of a configuration value, _BounceInfo by its attributes."""
+    t = type(value)
+    if t.__name__ == '_BounceInfo':
+        return ('_BounceInfo', config_typed(vars(value)))
+    if t in (list, tuple):
+        return (t.__name__, [config_typed(x) for x in value])
+    if t is dict:
+        return ('dict', sorted(((config_typed(k), config_typed(v))
+                                for k, v in value.items()), key=repr))
+    return typed(value)
+
+
+def raw_config(**attrs):
+    """A config.pck that holds attrs (raw values) with ASCII byte string
+    names, as Python 2 pickles it."""
+    return Storage.dumps_pickle(
+        {name.encode('ascii'): value for name, value in attrs.items()}, 1)
+
+
+def stored(config, forms=None):
+    """The raw value that dumps_config() gives Python 2 for config."""
+    return Storage.loads_pickle(Storage.dumps_config(config, forms))
+
+
+def strings_in(value, found=None):
+    """The types of the strings in a configuration value."""
+    if found is None:
+        found = set()
+    if type(value) in (bytes, str):
+        found.add(type(value))
+    elif type(value) is dict:
+        for k, v in value.items():
+            strings_in(k, found)
+            strings_in(v, found)
+    elif type(value) in (list, tuple):
+        for v in value:
+            strings_in(v, found)
+    elif type(value).__name__ == '_BounceInfo':
+        strings_in(vars(value), found)
+    return found
+
+
+RU_DESCRIPTION = 'Русский список рассылки'
+RU_SMIRNOV = 'Сергей Смирнов'
+
+
+class ConfigLoadTest(StorageTestCase):
+    """load_config() decodes every attribute of the fixtures by its rule."""
+
+    def load(self, label):
+        for name, marshalled, data in config_fixtures():
+            if name == label:
+                return Storage.load_config(io.BytesIO(data), marshalled)
+        raise KeyError(label)
+
+    def test_every_fixture_configuration_loads_as_text(self):
+        configs = config_fixtures()
+        self.assertGreaterEqual(len(configs), 67)
+        for label, marshalled, data in configs:
+            with self.subTest(label):
+                config = Storage.load_config(io.BytesIO(data), marshalled)
+                self.assertIs(type(config), dict)
+                self.assertTrue(all(type(k) is str for k in config))
+                self.assertEqual(strings_in(config), {str})
+                for info in config.get('bounce_info', {}).values():
+                    if not label.endswith('config.db'):
+                        self.assertEqual(type(info).__name__, '_BounceInfo')
+                        self.assertEqual(type(info).__module__,
+                                         'Mailman.Bouncer')
+
+    def test_2_1_39_lists_have_the_attributes_of_the_schema(self):
+        for name in ('plain', 'priv', 'rich', 'russian'):
+            config = self.load('2.1.39/lists/%s/config.pck' % name)
+            self.assertEqual(len(config), 145)
+            self.assertEqual(set(config) - set(Storage.CONFIG_SCHEMA),
+                             set())
+
+    def test_german_list(self):
+        config = self.load('2.1.39/lists/rich/config.pck')
+        self.assertEqual(config['preferred_language'], 'de')
+        self.assertEqual(config['description'],
+                         'Reichhaltige Liste f\xfcr \xdcberg\xe4nge')
+        self.assertEqual(config['subject_prefix'], '[rich] ')
+        self.assertEqual(config['usernames']['carol@example.com'],
+                         'Carol M\xfcller')
+        self.assertEqual(config['usernames']['kenji@example.jp'],
+                         '山田健二')
+        self.assertEqual(config['members']['bob.upper@example.com'],
+                         'Bob.Upper@example.com')
+        self.assertEqual(config['digest_members']['dave@example.com'], 0)
+        info = config['bounce_info']['ivan@example.com']
+        self.assertEqual(info.member, 'ivan@example.com')
+        self.assertIs(type(info.score), float)
+        self.assertEqual(info.date, (2026, 11, 24))
+        self.assertIsNone(info.cookie)
+        info = config['bounce_info']['grace@example.com']
+        self.assertIs(type(info.score), int)
+        self.assertEqual(info.cookie,
+                         '3bb45210dd590417c13aa0e6c8710fff5a306e55')
+        self.assertEqual(config['topics'][0],
+                         ('Announcements', 'announce|ankuendigung',
+                          'Ank\xfcndigungen', False))
+
+    def test_english_list(self):
+        config = self.load('2.1.39/lists/plain/config.pck')
+        self.assertEqual(config['subject_prefix'], '[Plain] ')
+        self.assertEqual(config['real_name'], 'Plain')
+        self.assertEqual(config['owner'], ['owner@example.com'])
+        self.assertEqual(config['usernames']['paula@example.com'],
+                         'Paula Plain')
+        self.assertEqual(len(config['password']), 40)
+
+    def test_russian_list_at_every_data_version(self):
+        # KOI8-R up to 2.1.14 (data_version 98), recoded on loading;
+        # UTF-8 from 2.1.20 (108) on.
+        for release, version in (('2.1.3', 88), ('2.1.5', 90),
+                                 ('2.1.9', 96), ('2.1.14', 98),
+                                 ('2.1.20', 108), ('2.1.29', 110),
+                                 ('2.1.33', 112), ('2.1.39', 112)):
+            with self.subTest(release):
+                config = self.load('%s/lists/russian/config.pck' % release)
+                self.assertEqual(config['data_version'], version)
+                self.assertEqual(config['description'], RU_DESCRIPTION)
+                self.assertEqual(config['usernames']['smirnov@example.ru'],
+                                 RU_SMIRNOV)
+                self.assertEqual(config['subject_prefix'], '[russian] ')
+                self.assertEqual(config['usernames']['john@example.com'],
+                                 'John Smith')
+
+    def test_config_db_of_2_0(self):
+        config = self.load('oldfmt/config.db')
+        self.assertEqual(config['data_version'], 21)
+        # An English list: ISO-8859-1 stands for US-ASCII.
+        self.assertEqual(config['description'], 'Liste f\xfcr alte Daten')
+        self.assertEqual(config['members']['bob.smith@example.com'],
+                         'Bob.Smith@example.com')
+        for value in config['bounce_info'].values():
+            self.assertIs(type(value), list)
+
+    def test_undecodable_bytes_are_kept(self):
+        data = raw_config(
+            preferred_language=b'ru', data_version=112, real_name=b'X',
+            description=b'\xd0\x9f\xff\xfe end',
+            usernames={b'a@example.com': b'\xd0\x9f\xff'},
+            passwords={b'a@example.com': b'p\xe4ss'},
+            subject_prefix='[x] ')
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        self.assertEqual(config['description'], 'П\udcff\udcfe end')
+        self.assertEqual(config['usernames']['a@example.com'],
+                         'П\udcff')
+        self.assertEqual(config['passwords']['a@example.com'], 'p\udce4ss')
+        self.assertTypedEqual(stored(config, forms),
+                              Storage.loads_pickle(data))
+        # Without the forms too: a name with surrogate escapes is written
+        # as the bytes it was.
+        self.assertTypedEqual(stored(config), Storage.loads_pickle(data))
+        # Japanese (EUC-JP) with a broken sequence.
+        data = raw_config(preferred_language=b'ja', description=(
+            '日本'.encode('euc-jp') + b'\xa4'))
+        config = Storage.loads_config(data)
+        self.assertEqual(config['description'], '日本\udca4')
+        self.assertTypedEqual(stored(config), Storage.loads_pickle(data))
+
+    def test_corrupt_configurations(self):
+        self.assertRaises(Storage.CorruptDataError, Storage.load_config,
+                          io.BytesIO(fixture(CORRUPT)))
+        self.assertRaises(Storage.CorruptDataError, Storage.load_config,
+                          io.BytesIO(b''))
+        with self.assertRaises(Storage.CorruptDataError) as cm:
+            Storage.loads_config(Storage.dumps_pickle([1, 2], 1))
+        self.assertEqual(str(cm.exception),
+                         'Load() expected to return a dictionary')
+        for bad in ({1: 2}, {b'\xe9': 1}, {b'x': {b'\xe9': 1, '\xe9': 2}},
+                    {b'x': [{b'\xe9': 1, '\xe9': 2}]},
+                    {b'x': nested_list(200)}):
+            with self.subTest(bad):
+                self.assertRaises(Storage.CorruptDataError,
+                                  Storage.loads_config,
+                                  Storage.dumps_pickle(bad, 1))
+        self.assertRaises(Storage.CorruptDataError, Storage.loads_config,
+                          Storage.dumps_marshal([1]), marshalled=True)
+
+
+class ConfigSharedStringsTest(StorageTestCase):
+    """A string the configuration refers to many times (a pickle writes
+    it once and refers to it again) is converted once, so that reading
+    and writing take memory in proportion to the file."""
+
+    BIG = b'B' * 10000
+
+    def assertOneCopy(self, values):
+        self.assertEqual(values[0], 'B' * 10000)
+        self.assertTrue(all(v is values[0] for v in values),
+                        'the string is copied')
+
+    def test_config(self):
+        raw = {b'real_name': b'x', b'preferred_language': b'en',
+               b'data_version': 112, b'members': {}, b'passwords': {},
+               b'accept_these_nonmembers': [self.BIG] * 100}
+        data = Storage.dumps_pickle(raw, 1)
+        config = Storage.loads_config(data)
+        self.assertOneCopy(config['accept_these_nonmembers'])
+        config['info'] = config['accept_these_nonmembers'][0]
+        self.assertLess(len(Storage.dumps_config(config)), 2 * len(data))
+
+
+class ConfigRecodeTest(StorageTestCase):
+    """Romanian and Russian text stored before data_version 108 is
+    recoded as versions.py of 2.1.39 recodes it."""
+
+    def test_as_versions_py_recodes(self):
+        koi8 = RU_DESCRIPTION.encode('koi8-r')
+        utf8 = 'Ж'.encode('utf-8')      # valid UTF-8 (and KOI8-R)
+        data = raw_config(
+            preferred_language=b'ru', data_version=107, real_name=b'R',
+            description=koi8, info=utf8, msg_footer='unicode stays',
+            topics=[(b'name', b're', koi8, False)],
+            usernames={b'a@example.com': koi8, b'b@example.com': 'Б'},
+            passwords={b'a@example.com': koi8},
+            # Dict keys and instances are not recoded.
+            language={koi8: b'ru'},
+            bounce_info={b'a@example.com': Storage.Instance(
+                'Mailman.Bouncer', '_BounceInfo', {
+                    'member': koi8, 'cookie': None, 'score': 1.0,
+                    'date': (2026, 1, 1), 'noticesleft': 3,
+                    'lastnotice': (1970, 1, 2)})})
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        self.assertEqual(config['description'], RU_DESCRIPTION)
+        self.assertEqual(config['info'], 'Ж')
+        self.assertEqual(config['topics'][0][2], RU_DESCRIPTION)
+        self.assertEqual(config['usernames']['a@example.com'],
+                         RU_DESCRIPTION)
+        out = stored(config, forms)
+        self.assertEqual(out[b'description'], RU_DESCRIPTION.encode())
+        self.assertEqual(out[b'info'], utf8)
+        self.assertEqual(out[b'msg_footer'], 'unicode stays')
+        self.assertEqual(out[b'topics'],
+                         [(b'name', b're', RU_DESCRIPTION.encode(), False)])
+        self.assertTypedEqual(out[b'usernames'], {
+            b'a@example.com': RU_DESCRIPTION.encode(),
+            b'b@example.com': 'Б'})
+        self.assertEqual(out[b'passwords'][b'a@example.com'],
+                         RU_DESCRIPTION.encode())
+        self.assertEqual(list(out[b'language']), [koi8])
+        self.assertEqual(out[b'bounce_info'][b'a@example.com'].state[
+            'member'], koi8)
+        # Romanian.
+        ro = 'Listă de test'
+        config = Storage.loads_config(raw_config(
+            preferred_language=b'ro', data_version=90,
+            description=ro.encode('iso-8859-2')))
+        self.assertEqual(config['description'], ro)
+        self.assertEqual(stored(config)[b'description'], ro.encode())
+
+    def test_not_recoded(self):
+        koi8 = RU_DESCRIPTION.encode('koi8-r')
+        for lang, version in ((b'ru', 108), (b'en', 107), (b'de', 1)):
+            with self.subTest(lang, version=version):
+                data = raw_config(preferred_language=lang,
+                                  data_version=version, description=koi8)
+                config = Storage.loads_config(data)
+                self.assertEqual(stored(config)[b'description'], koi8)
+
+
+class ConfigDumpTest(StorageTestCase):
+    """dumps_config() writes what 2.1.39 stores, by the rules."""
+
+    def test_save_and_reload_is_the_identity(self):
+        for label, marshalled, data in config_fixtures():
+            with self.subTest(label):
+                forms = Storage.ConfigForms()
+                config = Storage.loads_config(data, marshalled, forms)
+                again = Storage.ConfigForms()
+                saved = Storage.dumps_config(config, forms)
+                reloaded = Storage.loads_config(saved, forms=again)
+                self.assertEqual(config_typed(reloaded),
+                                 config_typed(config))
+                self.assertEqual(Storage.dumps_config(reloaded, again),
+                                 saved)
+                if '/russian/' in label and config['data_version'] < 108:
+                    continue
+                orig = (Storage.loads_marshal if marshalled
+                        else Storage.loads_pickle)(data)
+                self.assertTypedEqual(Storage.loads_pickle(saved), orig)
+
+    def new_list(self, **attrs):
+        config = {'preferred_language': 'de', 'real_name': 'Liste',
+                  'data_version': 112}
+        config.update(attrs)
+        return config
+
+    def test_rules(self):
+        from Mailman.Bouncer import _BounceInfo
+        info = _BounceInfo('b@example.com', 2.0, (2026, 11, 24), 3)
+        info.cookie = 'ab' * 20
+        config = self.new_list(
+            description='Gr\xfc\xdfe €', subject_prefix='[Liste] ',
+            info='', owner=['owner@example.com'],
+            members={'a@example.com': 0, 'b@example.com': 'B@example.com'},
+            passwords={'a@example.com': 'geheim'},
+            usernames={'a@example.com': 'J\xf6rg', 'b@example.com': 'B\udce4'},
+            bounce_info={'b@example.com': info},
+            delivery_status={'b@example.com': (2, 1795539661.5)},
+            topics=[('Hard', 'hard|soft', 'Gr\xfc\xdfe', True)],
+            header_filter_rules=[('^Subject: x', 3, False)],
+            mod_password=None, last_post_time=0, advertised=True,
+            post_id=1.0)
+        self.assertTypedEqual(stored(config), {
+            b'preferred_language': b'de', b'real_name': b'Liste',
+            b'data_version': 112,
+            # Text in ISO-8859-1; the euro sign as a browser sends it.
+            b'description': b'Gr\xfc\xdfe &#8364;',
+            # The default of a new list is a byte string.
+            b'subject_prefix': b'[Liste] ',
+            b'info': b'', b'owner': [b'owner@example.com'],
+            b'members': {b'a@example.com': 0,
+                         b'b@example.com': b'B@example.com'},
+            b'passwords': {b'a@example.com': b'geheim'},
+            b'usernames': {b'a@example.com': 'J\xf6rg',
+                           b'b@example.com': b'B\xe4'},
+            b'bounce_info': {b'b@example.com': Storage.Instance(
+                'Mailman.Bouncer', '_BounceInfo', {
+                    'member': b'b@example.com', 'cookie': b'ab' * 20,
+                    'score': 2.0, 'date': (2026, 11, 24), 'noticesleft': 3,
+                    'lastnotice': info.lastnotice})},
+            b'delivery_status': {b'b@example.com': (2, 1795539661.5)},
+            b'topics': [(b'Hard', b'hard|soft', b'Gr\xfc\xdfe', True)],
+            b'header_filter_rules': [(b'^Subject: x', 3, False)],
+            b'mod_password': None, b'last_post_time': 0,
+            b'advertised': True, b'post_id': 1.0,
+        })
+        # A subject prefix set through the web is unicode.
+        config['subject_prefix'] = '[Gr\xfc\xdfe] '
+        self.assertTypedEqual(stored(config)[b'subject_prefix'],
+                              '[Gr\xfc\xdfe] ')
+
+    def test_unchanged_values_keep_their_form(self):
+        # 2.1.39 can hold unicode where the rule writes a byte string and
+        # the other way round; loading and saving keeps them, a change
+        # writes the rule's form.
+        data = raw_config(
+            preferred_language=b'en', real_name=b'Plain',
+            subject_prefix='[Plain] ', description='set by config_list',
+            usernames={b'a@example.com': b'From add_members',
+                       b'b@example.com': 'From the web'},
+            topics=[(b'name', 'regexp', b'text', False)])
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        self.assertEqual(sorted(forms.attributes),
+                         ['description', 'subject_prefix', 'topics'])
+        self.assertEqual(list(forms.items['usernames']), ['a@example.com'])
+        self.assertTypedEqual(stored(config, forms),
+                              Storage.loads_pickle(data))
+        config['subject_prefix'] = '[New] '
+        config['description'] = 'changed'
+        config['usernames']['a@example.com'] = 'Changed'
+        config['usernames']['c@example.com'] = 'New'
+        config['topics'].append(('second', 're', 'more', True))
+        out = stored(config, forms)
+        self.assertTypedEqual(out[b'subject_prefix'], '[New] ')
+        self.assertTypedEqual(out[b'description'], b'changed')
+        self.assertTypedEqual(out[b'usernames'], {
+            b'a@example.com': 'Changed', b'b@example.com': 'From the web',
+            b'c@example.com': 'New'})
+        self.assertTypedEqual(out[b'topics'], [
+            (b'name', b'regexp', b'text', False),
+            (b'second', b're', b'more', True)])
+        # A value equal in Python but of another type is a change.
+        config = Storage.loads_config(raw_config(x=[1, b'\xe9', 'u']),
+                                      forms=forms)
+        config['x'][0] = True
+        self.assertTypedEqual(stored(config, forms)[b'x'],
+                              [True, b'\xe9', b'u'])
+
+    def test_attributes_not_in_the_schema(self):
+        # The default rule: text in the list's charset, written as a byte
+        # string unless it was read as unicode and did not change.
+        self.assertIs(Storage.DEFAULT_RULE, Storage.TEXT)
+        self.assertNotIn('site_extra', Storage.CONFIG_SCHEMA)
+        data = raw_config(preferred_language=b'de',
+                          site_extra=[b'Gr\xfc\xdfe', 'unicode', 1],
+                          site_text='Gr\xfc\xdfe')
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        self.assertTypedEqual(config['site_extra'], ['Gr\xfc\xdfe',
+                                                     'unicode', 1])
+        self.assertTypedEqual(stored(config, forms),
+                              Storage.loads_pickle(data))
+        config['site_text'] = 'Gr\xfc\xdfe!'
+        config['site_new'] = {'k\xe9y': ('€', None, 2.5)}
+        out = stored(config, forms)
+        self.assertTypedEqual(out[b'site_text'], b'Gr\xfc\xdfe!')
+        self.assertTypedEqual(out[b'site_new'],
+                              {b'k\xe9y': (b'&#8364;', None, 2.5)})
+        self.assertTypedEqual(out[b'site_extra'],
+                              [b'Gr\xfc\xdfe', 'unicode', 1])
+        # Bytes are a Python 2 str as they are.
+        self.assertTypedEqual(stored({'x': b'\xff'})[b'x'], b'\xff')
+
+    def test_values_that_cannot_be_stored(self):
+        for bad in ({'x': {1, 2}}, {'x': [object()]}, {1: 2},
+                    {'\xe9': 1}, {'x': bytearray(b'a')},
+                    {'x': Storage.Instance('os', 'system', {})}):
+            with self.subTest(bad):
+                fp = io.BytesIO()
+                self.assertRaises(TypeError, Storage.dump_config, bad, fp)
+                self.assertEqual(fp.getvalue(), b'')
+        loop = []
+        loop.append(loop)
+        self.assertRaises(ValueError, Storage.dumps_config, {'x': loop})
+        self.assertRaises(ValueError, Storage.dumps_config,
+                          {'x': nested_list(200)})
+        self.assertRaises(ValueError, Storage.dumps_config,
+                          {'x': {b'a': 1, 'a': 2}})
+
+
+
+class HeaderFilterRulesDumpTest(StorageTestCase):
+    def new_list(self, **attrs):
+        config = {'preferred_language': 'de', 'real_name': 'Liste',
+                  'data_version': 112}
+        config.update(attrs)
+        return config
+
+    def test_non_ascii_header_filter_patterns_are_written_as_unicode(self):
+        # As the Privacy page of 2.1.39 stored a pattern
+        # (Utils.xml_to_unicode()); an ASCII one as a byte string, which
+        # Python 2 takes for the same.
+        config = self.new_list(header_filter_rules=[
+            ('^Subject: K\xe4se', 3, False), ('^X-Spam: yes', 2, False)])
+        raw = Storage.loads_pickle(Storage.dumps_config(config))
+        self.assertTypedEqual(raw[b'header_filter_rules'], [
+            ('^Subject: K\xe4se', 3, False), (b'^X-Spam: yes', 2, False)])
+        # Raw bytes, from a pattern stored by Python 2 as a byte string
+        # that does not decode, are written as those bytes.
+        config['header_filter_rules'] = [('K\udcc3\udca4se', 3, False)]
+        raw = Storage.loads_pickle(Storage.dumps_config(config))
+        self.assertTypedEqual(raw[b'header_filter_rules'],
+                              [(b'K\xc3\xa4se', 3, False)])
+
+
+class UnicodeWriterTest(StorageTestCase):
+    """Storage.Unicode: a Python 2 unicode with lone surrogates."""
+
+    def test_written_as_python2_writes_it(self):
+        # The bytes of Python 2.7's cPickle.dumps(u'Bad \\udce4 utf8', p).
+        self.assertEqual(
+            Storage.dumps_pickle(Storage.Unicode('Bad \udce4 utf8'), 1),
+            b'X\x0c\x00\x00\x00Bad \xed\xb3\xa4 utf8q\x01.')
+        self.assertEqual(
+            Storage.dumps_pickle(Storage.Unicode('Bad \udce4 utf8'), 0),
+            b'VBad \\udce4 utf8\np1\n.')
+        self.assertEqual(Storage.loads_pickle(Storage.dumps_pickle(
+            [Storage.Unicode('\ud83d x')], 1)), ['\ud83d x'])
+
+    def test_plain_str_with_surrogates_is_still_refused(self):
+        self.assertRaises(TypeError, Storage.dumps_pickle, 'a\udce4', 1)
+        self.assertRaises(TypeError, Storage.dumps_marshal,
+                          Storage.Unicode('a\udce4'))
+
+
+class ConfigFormsMoreTest(StorageTestCase):
+    """Lone surrogates, the ASCII rule, the subject prefix and the
+    charset after a change of language."""
+
+    def surrogates(self):
+        with open(SURROGATES, 'rb') as fp:
+            data = fp.read()
+        forms = Storage.ConfigForms()
+        return data, Storage.loads_config(data, forms=forms), forms
+
+    def test_lone_surrogates_are_written_back(self):
+        data, config, forms = self.surrogates()
+        self.assertEqual(config['usernames']['emoji@example.com'],
+                         'Emoji \ud83d Fan')
+        self.assertEqual(config['subject_prefix'], '[x \ude00] ')
+        config['description'] = 'changed'
+        out = stored(config, forms)
+        orig = Storage.loads_pickle(data)
+        for name in (b'usernames', b'subject_prefix', b'passwords'):
+            self.assertTypedEqual(out[name], orig[name])
+        # A value set by the port with surrogate escapes is bytes; one
+        # with other lone surrogates is a unicode that keeps them.
+        config['usernames']['emoji@example.com'] = 'New \udcff'
+        self.assertTypedEqual(
+            stored(config, forms)[b'usernames'][b'emoji@example.com'],
+            b'New \xff')
+        config['usernames']['emoji@example.com'] = 'New \ud83d'
+        self.assertTypedEqual(
+            stored(config, forms)[b'usernames'][b'emoji@example.com'],
+            'New \ud83d')
+
+    def test_ascii_rule_holds_bytes(self):
+        data, config, forms = self.surrogates()
+        password = config['passwords']['bytes@example.com']
+        self.assertEqual(password, 'p\udce4sswort')
+        self.assertEqual(
+            stored(config, forms)[b'passwords'][b'bytes@example.com'],
+            b'p\xe4sswort')
+        self.assertEqual(stored(config)[b'passwords'][b'bytes@example.com'],
+                         b'p\xe4sswort')
+        config['passwords']['emoji@example.com'] = 'p\xe4sswort'
+        with self.assertRaises(ValueError) as cm:
+            Storage.dumps_config(config, forms)
+        self.assertIn('attribute passwords', str(cm.exception))
+        self.assertIn('emoji@example.com', str(cm.exception))
+        self.assertRaises(ValueError, Storage.dumps_config,
+                          {'owner': ['j\xf6rg@example.com']})
+        self.assertRaises(ValueError, Storage.dumps_config,
+                          {'password': '\ud800'})
+        # A Python 2 unicode password (config_list) is kept as it was.
+        data = raw_config(password='p\xe4ss')
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        self.assertTypedEqual(stored(config, forms)[b'password'], 'p\xe4ss')
+
+    def test_prefix_keeps_the_form_it_was_read_in(self):
+        from Mailman import mm_cfg
+        data = raw_config(real_name=b'Plain', subject_prefix=b'[Plain] ')
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        config['real_name'] = 'PLAIN'
+        self.assertTypedEqual(stored(config, forms)[b'subject_prefix'],
+                              b'[Plain] ')
+        config['subject_prefix'] = '[PLAIN] '
+        self.assertTypedEqual(stored(config, forms)[b'subject_prefix'],
+                              b'[PLAIN] ')
+        config['subject_prefix'] = '[edited] '
+        self.assertTypedEqual(stored(config, forms)[b'subject_prefix'],
+                              '[edited] ')
+        # A site's default with another attribute, as InitVars() fills
+        # it in, is still the default of a new list.
+        saved = mm_cfg.DEFAULT_SUBJECT_PREFIX
+        mm_cfg.DEFAULT_SUBJECT_PREFIX = '[%(real_name)s at %(host_name)s] '
+        try:
+            config = {'real_name': 'New', 'host_name': 'example.com',
+                      'subject_prefix': '[New at example.com] '}
+            self.assertTypedEqual(stored(config)[b'subject_prefix'],
+                                  b'[New at example.com] ')
+        finally:
+            mm_cfg.DEFAULT_SUBJECT_PREFIX = saved
+
+    def test_text_follows_the_language(self):
+        # 2.1.39 kept the bytes of the old charset when the language
+        # changed; the port writes the text in the new one.
+        data = raw_config(preferred_language=b'de',
+                          description=b'F\xfcr alle')
+        forms = Storage.ConfigForms()
+        config = Storage.loads_config(data, forms=forms)
+        config['preferred_language'] = 'ru'
+        self.assertEqual(stored(config, forms)[b'description'],
+                         b'F\xc3\xbcr alle')
+        # A language that Mailman does not know: US-ASCII, the other
+        # characters as character references.
+        config['preferred_language'] = 'xx'
+        self.assertEqual(stored(config, forms)[b'description'],
+                         b'F&#252;r alle')
+
+    def test_shared_container_follows_each_rule(self):
+        shared = ['J\xf6rg']
+        out = stored({'preferred_language': 'de',
+                      'usernames': {'a@example.com': shared},
+                      'site_names': shared})
+        self.assertTypedEqual(out[b'usernames'][b'a@example.com'],
+                              ['J\xf6rg'])
+        self.assertTypedEqual(out[b'site_names'], [b'J\xf6rg'])
+
+
+# Runs under Python 2.7: loads the configurations that the port wrote
+# and the originals, under cPickle and pickle (marshal for config.db),
+# with stub classic classes for the instances, and compares them type
+# for type; a Russian or Romanian original from before data_version 108
+# is first recoded by the code of versions.py of 2.1.39.  For the lists
+# that the port made it reports the type of every value by path and the
+# values of some attributes.
+PY2_CONFIG_HELPER = r'''
+import cPickle, json, marshal, pickle, sys, types
+
+for module in ('Mailman', 'Mailman.Bouncer'):
+    sys.modules[module] = types.ModuleType(module)
+sys.modules['Mailman'].Bouncer = sys.modules['Mailman.Bouncer']
+sys.modules['Mailman.Bouncer']._BounceInfo = types.ClassType(
+    '_BounceInfo', (), {'__module__': 'Mailman.Bouncer'})
+
+def inst(module, name, state):
+    return types.InstanceType(getattr(sys.modules[module], name), state)
+
+def norm(v):
+    t = type(v)
+    if t is types.InstanceType:
+        return ('inst', v.__class__.__module__, v.__class__.__name__,
+                norm(v.__dict__))
+    if t is dict:
+        return ('dict', sorted((norm(k), norm(x)) for k, x in v.items()))
+    if t in (list, tuple):
+        return (t.__name__, [norm(x) for x in v])
+    if t is float:
+        return ('float', repr(v))
+    return (t.__name__, v)
+
+# versions.py of Mailman 2.1.39, UpdateOldVars(): recode(), doitem()
+# and convert(), applied to the attributes of a loaded configuration.
+def recode(mlist, f, t):
+    for x in mlist.keys():
+        nv = doitem(mlist[x], f, t)
+        if nv:
+            mlist[x] = nv
+
+def doitem(v, f, t):
+    changed = False
+    if isinstance(v, str):
+        return convert(v, f, t)
+    elif isinstance(v, list):
+        for i in range(len(v)):
+            nv = doitem(v[i], f, t)
+            if nv:
+                changed = True
+                v[i] = nv
+        if changed:
+            return v
+        else:
+            return None
+    elif isinstance(v, tuple):
+        nt = ()
+        for i in range(len(v)):
+            nv = doitem(v[i], f, t)
+            if nv:
+                changed = True
+                nt += (nv,)
+            else:
+                nt += (v[i],)
+        if changed:
+            return nt
+        else:
+            return None
+    elif isinstance(v, dict):
+        for k, ov in v.items():
+            nv = doitem(ov, f, t)
+            if nv:
+                changed = True
+                v[k] = nv
+        if changed:
+            return v
+        else:
+            return None
+    else:
+        return None
+
+def convert(s, f, t):
+    try:
+        u = unicode(s, f)
+        is_f = True
+    except ValueError:
+        is_f = False
+    try:
+        unicode(s, t)
+        is_t = True
+    except ValueError:
+        is_t = False
+    if is_f and not is_t:
+        return u.encode(t, 'replace')
+    else:
+        return None
+
+def paths(v, path, out):
+    t = type(v)
+    if t is dict:
+        for k, x in v.items():
+            paths(k, path + '{k}', out)
+            paths(x, path + '{v}', out)
+    elif t is list:
+        for x in v:
+            paths(x, path + '[*]', out)
+    elif t is tuple:
+        for i, x in enumerate(v):
+            paths(x, '%s[%d]' % (path, i), out)
+    elif t is types.InstanceType:
+        out.add('%s:%s.%s' % (path, v.__class__.__module__,
+                              v.__class__.__name__))
+        for k, x in v.__dict__.items():
+            paths(x, path + '.' + k, out)
+    else:
+        out.add(path + ':' + t.__name__)
+    return out
+
+def load(path, mod):
+    return mod.load(open(path, 'rb'))
+
+job = json.load(open(sys.argv[1]))
+result = {'pairs': [], 'created': {}, 'snapshot': []}
+for label, orig, kind, new, charset in job['pairs']:
+    for mod in (cPickle, pickle):
+        a = load(orig, kind == 'marshal' and marshal or mod)
+        if charset:
+            recode(a, charset, 'utf-8')
+        try:
+            b = norm(load(new, mod))
+        except Exception, e:
+            b = 'cannot load: %s: %s' % (e.__class__.__name__, e)
+        a = norm(a)
+        result['pairs'].append(
+            [label, mod.__name__, a == b and 'same' or repr(b)[:300]])
+snapshot = set()
+for path in job['snapshot']:
+    for k, x in load(path, cPickle).items():
+        paths(x, k, snapshot)
+result['snapshot'] = sorted(snapshot)
+for name, path, expected in job['created']:
+    found = {}
+    for mod in (cPickle, pickle):
+        d = load(path, mod)
+        found[mod.__name__] = {
+            'paths': sorted(reduce(lambda s, k: paths(d[k], k, s), d,
+                                   set())),
+            'values': dict((k, norm(d.get(k)) == norm(eval(src))
+                            or repr(d.get(k))) for k, src in expected),
+        }
+    result['created'][name] = found
+json.dump(result, sys.stdout)
+'''
+
+
 @unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
 class TextFormPython2Test(StorageTestCase):
     """Python 2 parses what message_to_raw() gives into a message with the
@@ -2143,3 +2895,186 @@ class TextFormPython2Test(StorageTestCase):
                     self.assertEqual(got['payload'],
                                      latin1(msg.get_payload()))
         self.assertGreaterEqual(unixfroms, 1)
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class ConfigPython2Test(UnitTestCase):
+    """Python 2.7 loads the configurations that the port writes as the
+    values and types that Mailman 2.1.39 stores."""
+
+    @classmethod
+    def setUpClass(cls):
+        UnitTestCase.setUpClass()
+        StorageTestCase.setUpClass()
+        cls.dir = tempfile.mkdtemp()
+        try:
+            cls.prepare()
+        except BaseException:
+            shutil.rmtree(cls.dir)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir)
+
+    @classmethod
+    def prepare(cls):
+        job = {'pairs': [], 'snapshot': [], 'created': []}
+        cls.bytes_names = 0
+        for i, (label, marshalled, data) in enumerate(config_fixtures()):
+            orig = os.path.join(cls.dir, 'orig%d' % i)
+            new = os.path.join(cls.dir, 'new%d' % i)
+            with open(orig, 'wb') as fp:
+                fp.write(data)
+            forms = Storage.ConfigForms()
+            config = Storage.loads_config(data, marshalled, forms)
+            with open(new, 'wb') as fp:
+                Storage.dump_config(config, fp, forms)
+            raw = (Storage.loads_marshal if marshalled
+                   else Storage.loads_pickle)(data)
+            if any(type(v) is bytes
+                   for v in raw.get(b'usernames', {}).values()):
+                cls.bytes_names += 1
+            charset = None
+            if config.get('data_version', 0) < 108:
+                charset = {'ru': 'koi8-r', 'ro': 'iso-8859-2'}.get(
+                    config.get('preferred_language'))
+            job['pairs'].append((label, orig, marshalled and 'marshal'
+                                 or 'pickle', new, charset))
+            if label.startswith('2.1.39/') and label.endswith('/config.pck'):
+                job['snapshot'].append(orig)
+        cls.npairs = len(job['pairs'])
+        cls.created = cls.create_lists()
+        for name, (path, expected) in sorted(cls.created.items()):
+            job['created'].append(
+                (name, path, sorted((k, py2_source(v))
+                                    for k, v in expected.items())))
+        jobfile = os.path.join(cls.dir, 'job.json')
+        with open(jobfile, 'w') as fp:
+            json.dump(job, fp)
+        helper = os.path.join(cls.dir, 'helper.py')
+        with open(helper, 'w') as fp:
+            fp.write(PY2_CONFIG_HELPER)
+        environ = dict(os.environ)
+        environ.pop('PYTHONPATH', None)
+        proc = subprocess.run([PYTHON2, '-E', '-s', helper, jobfile],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=environ, cwd=cls.dir, timeout=600)
+        if proc.returncode:
+            raise AssertionError('python2 failed:\n%s'
+                                 % proc.stderr.decode())
+        cls.result = json.loads(proc.stdout.decode())
+
+    @classmethod
+    def create_lists(cls):
+        """Make lists as the port's code makes them, save them, and return
+        {name: (copy of config.pck, {attribute: raw value that 2.1.39
+        stores for the same actions})}."""
+        import time
+        from Mailman import MailList, MemberAdaptor, mm_cfg
+        from Mailman.Bouncer import _BounceInfo
+        env.reset_var()
+        out = {}
+        today = time.localtime()[:3]
+        for name, lang, description, names in (
+                ('rich', 'de', 'Reichhaltige Liste f\xfcr \xdcberg\xe4nge',
+                 {'carol@example.com': 'Carol M\xfcller',
+                  'kenji@example.jp': '山田健二'}),
+                ('russian', 'ru', RU_DESCRIPTION,
+                 {'smirnov@example.ru': RU_SMIRNOV})):
+            charset = Storage.config_charset(lang)
+            mlist = MailList.MailList()
+            mlist.Create(name, 'owner@example.com', 'pw')
+            try:
+                mlist.preferred_language = lang
+                mlist.available_languages = ['en', lang]
+                mlist.description = description
+                mlist.subject_prefix = '[%s] ' % name
+                mlist.topics = [('Announcements', 'announce|news',
+                                 description, False)]
+                mlist.header_filter_rules = [('^Subject: .*spam', 3, False)]
+                for addr, realname in sorted(names.items()):
+                    mlist.addNewMember(addr, realname=realname,
+                                       password='pw-' + addr[0])
+                mlist.addNewMember('Bob.Upper@Example.COM', digest=1,
+                                   password='bobpw')
+                mlist.addNewMember('grace@example.com', password='gpw')
+                info = _BounceInfo('grace@example.com', 1.0, today, 3)
+                mlist.setBounceInfo('grace@example.com', info)
+                mlist.setDeliveryStatus('bob.upper@example.com',
+                                        MemberAdaptor.BYUSER)
+                mlist.setMemberOption('grace@example.com', mm_cfg.Moderate,
+                                      1)
+                mlist.Save()
+                status = mlist.delivery_status['bob.upper@example.com']
+            finally:
+                mlist.Unlock()
+            path = os.path.join(cls.dir, 'created-' + name)
+            shutil.copy(os.path.join(mlist.fullpath(), 'config.pck'), path)
+            enc = lambda s: s.encode(charset)
+            expected = {
+                'preferred_language': lang.encode(),
+                'description': enc(description),
+                # Set through the web: unicode.
+                'subject_prefix': '[%s] ' % name,
+                'usernames': {addr.encode(): realname
+                              for addr, realname in names.items()},
+                'members': dict(
+                    [(addr.encode(), 0) for addr in names] +
+                    [(b'grace@example.com', 0)]),
+                'digest_members': {
+                    b'bob.upper@example.com': b'Bob.Upper@Example.COM'},
+                'passwords': dict(
+                    [(addr.encode(), ('pw-' + addr[0]).encode())
+                     for addr in names] +
+                    [(b'bob.upper@example.com', b'bobpw'),
+                     (b'grace@example.com', b'gpw')]),
+                'topics': [(b'Announcements', b'announce|news',
+                            enc(description), False)],
+                'header_filter_rules': [(b'^Subject: .*spam', 3, False)],
+                'bounce_info': {b'grace@example.com': Storage.Instance(
+                    'Mailman.Bouncer', '_BounceInfo', {
+                        'member': b'grace@example.com', 'cookie': None,
+                        'score': 1.0, 'date': today, 'noticesleft': 3,
+                        'lastnotice': info.lastnotice})},
+                'delivery_status': {b'bob.upper@example.com': status},
+                'user_options': dict(
+                    [(addr.encode(), mlist.new_member_options)
+                     for addr in names] +
+                    [(b'bob.upper@example.com', mlist.new_member_options),
+                     (b'grace@example.com',
+                      mm_cfg.Moderate | mlist.new_member_options)]),
+                'owner': [b'owner@example.com'],
+                'available_languages': [b'en', lang.encode()],
+                'real_name': name.capitalize().encode(),
+            }
+            out[name] = (path, expected)
+        return out
+
+    def test_rewritten_fixtures_load_equal(self):
+        results = self.result['pairs']
+        self.assertGreaterEqual(self.npairs, 67)
+        # The Russian lists hold names that bin/add_members stored as
+        # byte strings next to unicode ones.
+        self.assertGreaterEqual(self.bytes_names, 16)
+        self.assertEqual(len(results), 2 * self.npairs)
+        self.assertEqual([r for r in results if r[2] != 'same'], [])
+
+    def test_lists_made_by_the_port(self):
+        snapshot = set(self.result['snapshot'])
+        self.assertIn('usernames{v}:unicode', snapshot)
+        self.assertEqual(sorted(self.result['created']),
+                         ['rich', 'russian'])
+        for name, found in sorted(self.result['created'].items()):
+            for mod in ('cPickle', 'pickle'):
+                with self.subTest(name, module=mod):
+                    values = found[mod]['values']
+                    self.assertEqual(
+                        {k: v for k, v in values.items() if v is not True},
+                        {})
+                    self.assertEqual(len(values),
+                                     len(self.created[name][1]))
+                    # Every value has a type that 2.1.39 stores at that
+                    # place itself (in its own lists of the snapshot).
+                    self.assertEqual(
+                        set(found[mod]['paths']) - snapshot, set())
