@@ -15,12 +15,15 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301,
 # USA.
 
+from __future__ import annotations
+
 #
 # site modules
 #
 import os
 import time
 import errno
+from typing import TYPE_CHECKING, Any
 
 #
 # package/project modules
@@ -30,6 +33,10 @@ from Mailman import LockFile
 from Mailman import Storage
 from Mailman import Utils
 from Mailman.Logging.Syslog import syslog
+
+if TYPE_CHECKING:
+    from Mailman.Archiver.HyperArch import Article
+    from Mailman.MailList import MailList
 
 CACHESIZE = pipermail.CACHESIZE
 
@@ -57,29 +64,30 @@ class DumbBTree:
     SortedDictionary.
     """
 
-    def __init__(self, path, charset='us-ascii', index=None):
+    def __init__(self, path: str, charset: str = 'us-ascii',
+                 index: str | None = None) -> None:
         self.current_index = 0
         self.path = path
         self.charset = charset
         self.index = index
         self._forms = Storage.ArchiveIndexForms()
-        self._sortkeys = {}
+        self._sortkeys: dict[Any, Any] = {}
         self.lockfile = LockFile.LockFile(self.path + ".lock")
         self.lock()
         self.__dirty = 0
-        self.dict = {}
-        self.sorted = []
+        self.dict: dict[Any, Any] = {}
+        self.sorted: list[Any] = []
         self.load()
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return "DumbBTree(%s)" % self.path
 
-    def __sort(self, dirty=None):
+    def __sort(self, dirty: int | None = None) -> None:
         if self.__dirty == 1 or dirty:
             self.sorted = sorted(self.dict, key=self.__sortkey)
             self.__dirty = 0
 
-    def __sortkey(self, key):
+    def __sortkey(self, key: Any) -> Any:
         try:
             return self._sortkeys[key]
         except KeyError:
@@ -87,16 +95,16 @@ class DumbBTree:
                 key, self.charset, self.index, self._forms)
             return value
 
-    def lock(self):
+    def lock(self) -> None:
         self.lockfile.lock()
 
-    def unlock(self):
+    def unlock(self) -> None:
         try:
             self.lockfile.unlock()
         except LockFile.NotLockedError:
             pass
 
-    def __delitem__(self, item):
+    def __delitem__(self, item: Any) -> None:
         # if first hasn't been called, we can skip the sort
         if self.current_index == 0:
             del self.dict[item]
@@ -118,12 +126,12 @@ class DumbBTree:
         else:
             self.current_index = self.current_index + 1
 
-    def clear(self):
+    def clear(self) -> None:
         # bulk clearing much faster than deleting each item, esp. with the
         # implementation of __delitem__() above :(
         self.dict = {}
 
-    def first(self):
+    def first(self) -> tuple[Any, Any]:
         self.__sort() # guarantee that the list is sorted
         if not self.sorted:
             raise KeyError
@@ -132,7 +140,7 @@ class DumbBTree:
             self.current_index = 1
             return key, self.dict[key]
 
-    def last(self):
+    def last(self) -> tuple[Any, Any]:
         if not self.sorted:
             raise KeyError
         else:
@@ -140,7 +148,7 @@ class DumbBTree:
             self.current_index = len(self.sorted) - 1
             return key, self.dict[key]
 
-    def next(self):
+    def next(self) -> tuple[Any, Any]:
         try:
             key = self.sorted[self.current_index]
         except IndexError:
@@ -148,10 +156,10 @@ class DumbBTree:
         self.current_index = self.current_index + 1
         return key, self.dict[key]
 
-    def has_key(self, key):
+    def has_key(self, key: Any) -> bool:
         return key in self.dict
 
-    def set_location(self, loc):
+    def set_location(self, loc: str) -> tuple[Any, Any]:
         index = 0
         self.__sort()
         for key in self.sorted:
@@ -161,10 +169,10 @@ class DumbBTree:
             index = index + 1
         raise KeyError(loc)
 
-    def __getitem__(self, item):
+    def __getitem__(self, item: Any) -> Any:
         return self.dict[item]
 
-    def __setitem__(self, item, val):
+    def __setitem__(self, item: Any, val: Any) -> None:
         # if first hasn't been called, then we don't need to worry
         # about sorting again
         if self.current_index == 0:
@@ -179,10 +187,10 @@ class DumbBTree:
         self.__sort(dirty=1)
         self.current_index = self.sorted.index(current_item)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.sorted)
 
-    def load(self):
+    def load(self) -> None:
         try:
             fp = open(self.path, 'rb')
             try:
@@ -206,7 +214,7 @@ class DumbBTree:
         else:
             self.__sort(dirty=1)
 
-    def close(self):
+    def close(self) -> None:
         data = Storage.dumps_archive_index(self.dict, self.charset,
                                            self.index, self._forms)
         omask = os.umask(0o07)
@@ -227,9 +235,16 @@ class DumbBTree:
 class HyperDatabase(pipermail.Database):
     __super_addArticle = pipermail.Database.addArticle
 
-    def __init__(self, basedir, mlist):
-        self.__cache = {}
-        self.__currentOpenArchive = None   # The currently open indices
+    # Set by __openIndices().
+    dateIndex: DumbBTree
+    authorIndex: DumbBTree
+    subjectIndex: DumbBTree
+    articleIndex: DumbBTree
+    threadIndex: DumbBTree
+
+    def __init__(self, basedir: str, mlist: MailList | None) -> None:
+        self.__cache: dict[str, Article] = {}
+        self.__currentOpenArchive: str | None = None   # The currently open indices
         self._mlist = mlist
         if mlist is None:
             self.charset = 'us-ascii'
@@ -239,7 +254,7 @@ class HyperDatabase(pipermail.Database):
         # Recently added articles, indexed only by message ID
         self.changed={}
 
-    def firstdate(self, archive):
+    def firstdate(self, archive: str) -> str:
         self.__openIndices(archive)
         date = 'None'
         try:
@@ -249,7 +264,7 @@ class HyperDatabase(pipermail.Database):
             pass
         return date
 
-    def lastdate(self, archive):
+    def lastdate(self, archive: str) -> str:
         self.__openIndices(archive)
         date = 'None'
         try:
@@ -259,16 +274,17 @@ class HyperDatabase(pipermail.Database):
             pass
         return date
 
-    def numArticles(self, archive):
+    def numArticles(self, archive: str) -> int:
         self.__openIndices(archive)
         return len(self.dateIndex)
 
-    def addArticle(self, archive, article, subject=None, author=None,
-                   date=None):
+    def addArticle(self, archive: str, article: pipermail.Article,
+                   subject: str | None = None, author: str | None = None,
+                   date: str | None = None) -> None:
         self.__openIndices(archive)
         self.__super_addArticle(archive, article, subject, author, date)
 
-    def __openIndices(self, archive):
+    def __openIndices(self, archive: str) -> None:
         if self.__currentOpenArchive == archive:
             return
         self.__closeIndices()
@@ -287,32 +303,33 @@ class HyperDatabase(pipermail.Database):
             setattr(self, i + 'Index', t)
         self.__currentOpenArchive = archive
 
-    def __closeIndices(self):
+    def __closeIndices(self) -> None:
         for i in ('date', 'author', 'subject', 'thread', 'article'):
             attr = i + 'Index'
             if hasattr(self, attr):
                 index = getattr(self, attr)
                 if i == 'article':
                     if not hasattr(self, 'archive_length'):
-                        self.archive_length = {}
+                        self.archive_length: dict[str | None, int] = {}
                     l = len(index)
                     self.archive_length[self.__currentOpenArchive] = l
                 index.close()
                 delattr(self, attr)
         self.__currentOpenArchive = None
 
-    def close(self):
+    def close(self) -> None:
         self.__closeIndices()
 
-    def hasArticle(self, archive, msgid):
+    def hasArticle(self, archive: str, msgid: str) -> bool:
         self.__openIndices(archive)
         return self.articleIndex.has_key(msgid)
 
-    def setThreadKey(self, archive, key, msgid):
+    def setThreadKey(self, archive: str, key: tuple[str, str],
+                     msgid: str) -> None:
         self.__openIndices(archive)
         self.threadIndex[key]=msgid
 
-    def getArticle(self, archive, msgid):
+    def getArticle(self, archive: str, msgid: str) -> Article:
         # Raises KeyError for an article the archive does not have, and for
         # one whose pickle cannot be read, which is set aside.
         self.__openIndices(archive)
@@ -334,7 +351,8 @@ class HyperDatabase(pipermail.Database):
             article = self.__cache[msgid]
         return article
 
-    def __set_aside(self, archive, msgid, buf, error):
+    def __set_aside(self, archive: str, msgid: str, buf: bytes,
+                    error: BaseException) -> None:
         # Keep the pickle in database/<archive>-article.bad.<time> and drop
         # the article from the article index; readers of the other indexes
         # skip it.  (Python 2 failed on every message instead.)
@@ -351,25 +369,26 @@ class HyperDatabase(pipermail.Database):
                'moved to %s', msgid, archive,
                str(error) or type(error).__name__, path)
 
-    def first(self, archive, index):
+    def first(self, archive: str, index: str) -> str | None:
         self.__openIndices(archive)
         index = getattr(self, index + 'Index')
         try:
-            key, msgid = index.first()
+            key, msgid = index.first()  # type: ignore[attr-defined]
             return msgid
         except KeyError:
             return None
 
-    def next(self, archive, index):
+    def next(self, archive: str, index: str) -> str | None:
         self.__openIndices(archive)
         index = getattr(self, index + 'Index')
         try:
-            key, msgid = index.next()
+            key, msgid = index.next()  # type: ignore[attr-defined]
             return msgid
         except KeyError:
             return None
 
-    def getOldestArticle(self, archive, subject):
+    def getOldestArticle(self, archive: str,  # type: ignore[override]
+                         subject: str) -> str | None:
         self.__openIndices(archive)
         subject = subject.lower()
         try:
@@ -381,10 +400,10 @@ class HyperDatabase(pipermail.Database):
         except KeyError:
             return None
 
-    def newArchive(self, archive):
+    def newArchive(self, archive: str) -> None:
         pass
 
-    def clearIndex(self, archive, index):
+    def clearIndex(self, archive: str, index: str) -> None:
         self.__openIndices(archive)
         if hasattr(self.threadIndex, 'clear'):
             self.threadIndex.clear()
