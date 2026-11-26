@@ -3787,3 +3787,137 @@ def dumps_archive_index(data, charset, index=None, forms=None):
             rawvalue = _archive_raw(value, codec, where, {})
         raw[rawkey] = rawvalue
     return dumps_marshal(raw)
+
+
+# =====================================================================
+# Data as Python 2 showed it, for the commands of bin/
+
+__all__ += ['load_objects', 'py2repr', 'py2str', 'stored_values']
+
+
+def load_objects(fp, marshal=False):
+    """Return the raw objects stored in the binary file fp: one (or none)
+    for marshal, a queue entry's message and metadata, or a stream of
+    pickles.  Raises CorruptDataError.
+    """
+    if marshal:
+        data = fp.read()
+        if not data:
+            return []
+        return [loads_marshal(data)]
+    try:
+        msg, data = load_queue_entry(fp)
+        entry = not fp.read(1)
+    except CorruptDataError:
+        entry = False
+    if entry:
+        return [msg, queue_metadata_to_raw(data)]
+    fp.seek(0)
+    return load_pickles(fp)
+
+
+def py2str(obj):
+    """What str() of obj, a value in the raw form, gave in Python 2."""
+    if isinstance(obj, bytes):
+        return obj.decode('ascii', 'surrogateescape')
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, float):
+        s = '%.12g' % obj
+        if s.lstrip('-').isdigit():
+            s += '.0'
+        return s
+    return py2repr(obj)
+
+
+def py2repr(obj):
+    """What repr() of obj, a value in the raw form, gave in Python 2,
+    with dict items sorted as pprint does."""
+    if isinstance(obj, bytes):
+        return repr(obj)[1:]
+    if isinstance(obj, str):
+        return 'u' + ascii(obj)
+    if isinstance(obj, Instance):
+        return _instance_repr(obj)
+    if isinstance(obj, dict):
+        return '{%s}' % ', '.join(
+            '%s: %s' % (py2repr(k), py2repr(v))
+            for k, v in sorted(obj.items(), key=py2_sortkey))
+    if isinstance(obj, list):
+        return '[%s]' % ', '.join(py2repr(x) for x in obj)
+    if isinstance(obj, tuple):
+        if len(obj) == 1:
+            return '(%s,)' % py2repr(obj[0])
+        return '(%s)' % ', '.join(py2repr(x) for x in obj)
+    if isinstance(obj, int) and not isinstance(obj, bool) and \
+            not -2**63 <= obj < 2**63:
+        return repr(obj) + 'L'
+    if isinstance(obj, (bool, int, float, type(None))):
+        return repr(obj)
+    # The message of a queue entry: Mailman.Message.Message shows its
+    # text, with an envelope header.
+    return str(obj)
+
+
+def py2_sortkey(item):
+    """Sort key of a dict item for py2repr(): None, numbers, others."""
+    key = item[0]
+    if key is None:
+        return (0, 0)
+    if isinstance(key, (bool, int, float)):
+        return (1, key)
+    if isinstance(key, bytes):
+        return (2, key.decode('latin-1'))
+    if isinstance(key, str):
+        return (2, key)
+    return (3, py2repr(key))
+
+
+def _instance_repr(inst):
+    # The __repr__() of the classes that have one, else what Python 2
+    # showed for a classic instance (without its address).
+    state = inst.state if isinstance(inst.state, dict) else {}
+
+    def get(name):
+        return py2str(state.get(name, 'n/a'))
+    if (inst.module, inst.name) == ('Mailman.Bouncer', '_BounceInfo'):
+        return """\
+<bounce info for member %s
+        current score: %s
+        last bounce date: %s
+        email notices left: %s
+        last notice date: %s
+        confirmation cookie: %s
+        >""" % (get('member'), get('score'), get('date'),
+                get('noticesleft'), get('lastnotice'), get('cookie'))
+    if (inst.module, inst.name) == ('Mailman.UserDesc', 'UserDesc'):
+        digest = state.get('digest', 'n/a')
+        if digest == 0:
+            digest = 'no'
+        elif digest == 1:
+            digest = 'yes'
+        secret = []
+        for name in ('fullname', 'password'):
+            value = state.get(name, 'n/a')
+            if isinstance(value, str):
+                value = value.encode('ascii', 'replace')
+            secret.append(py2str(value))
+        return '<UserDesc %s (%s) [%s] [digest? %s] [%s]>' % (
+            get('address'), secret[0], secret[1], py2str(digest),
+            get('language'))
+    try:
+        return str(message_from_raw(inst))
+    except CorruptDataError:
+        return '<%s.%s instance>' % (inst.module, inst.name)
+
+
+def stored_values(mlist):
+    """Return the attributes of mlist as its config.pck stores them, in
+    the raw form (with Python 2's types), as a dict keyed by name."""
+    config = {}
+    for key, value in vars(mlist).items():
+        if key[0] == '_' or callable(value):
+            continue
+        config[key] = value
+    raw = loads_pickle(dumps_config(config, mlist._config_forms))
+    return dict([(k.decode('ascii'), v) for k, v in raw.items()])

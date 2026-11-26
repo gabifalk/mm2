@@ -324,6 +324,19 @@ class RmlistTest(AdminBase):
         self.assert_usage(res, 'rmlist', rc=0, stream='out')
 
 
+# Prints the message of the SyntaxError that compiling the file argv[1]
+# gives, as bin/config_list -i compiles its input.
+COMPILE_ERROR = u'''\
+import sys
+with open(sys.argv[1], 'rb') as fp:
+    source = fp.read()
+try:
+    compile(source, sys.argv[1], 'exec')
+except SyntaxError as e:
+    print(e.msg)
+'''
+
+
 class ConfigListTest(AdminBase):
     def output(self, listname):
         res = self.run_ok('config_list', '-o', '-', listname)
@@ -333,6 +346,52 @@ class ConfigListTest(AdminBase):
     def mask_capture_time(text):
         # "## captured on <date>": the time of the export.
         return re.sub(r'(?m)^(## captured on ).*$', r'\1<DATE>', text)
+
+    def stored(self, listname, key):
+        """repr() of a list attribute as Python 2 loads it from config.pck
+        (bin/dumpdb shows Python 2's types)."""
+        found = re.findall(r"^ *'%s': (.*?),?$" % re.escape(key),
+                           self.dump(listname), re.M)
+        self.assertEqual(len(found), 1, key)
+        return found[0]
+
+    def test_config_list_literals_as_python2_read_them(self):
+        # A str literal is the bytes it has in the file, its escapes
+        # decoded, and the list stores them as a byte string; a u''
+        # literal is stored as unicode.  So what -o writes for a Russian
+        # (UTF-8) list reads back as it was.
+        self.create_list('ru', owner=OWNER, language='ru')
+        res = self.run_bin('config_list', '-i', self.write('ru.cfg', (
+            u'# -*- coding: utf-8 -*-\n'
+            u'description = "\u041f\u0440\u0438\u0432\u0435\u0442"\n'
+            u"info = u'Text'\n"
+            u"msg_footer = '\\xd1\\x82\\xd0\\xb5\\n' r'\\d+'\n"
+            ).encode('utf-8')), 'ru')
+        self.assertEqual((res.rc, res.err), (0, u''))
+        expected = {
+            'description': r"'\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5"
+                           r"\xd1\x82'",
+            'info': r"u'Text'",
+            'msg_footer': r"'\xd1\x82\xd0\xb5\n\\d+'",
+        }
+        for key, value in expected.items():
+            self.assertEqual(self.stored('ru', key), value, key)
+        # -o and -i again: the same values with the same types.
+        self.create_list('ru2', owner=OWNER, language='ru')
+        out = self.run_ok('config_list', '-o', '-', 'ru').out_bytes
+        res = self.run_bin('config_list', '-i', self.write('out.cfg', out),
+                           'ru2')
+        self.assertEqual(res.rc, 0, res.err)
+        for key, value in expected.items():
+            self.assertEqual(self.stored('ru2', key), value, key)
+        # An attribute of addresses stores the bytes too (it can hold no
+        # text), and a failure to save leaves no lock behind.
+        res = self.run_bin('config_list', '-i', self.write('a.cfg', (
+            b'acceptable_aliases = """b\\xe4r@example.com"""\n')), 'ru')
+        self.assertEqual((res.rc, res.err), (0, u''))
+        self.assertEqual(self.stored('ru', 'acceptable_aliases'),
+                         r"'b\xe4r@example.com'")
+        self.assertEqual(os.listdir(os.path.join(env.VAR, 'locks')), [])
 
     def test_config_list_roundtrip(self):
         self.create_list('rone', owner=OWNER)
@@ -425,12 +484,14 @@ class ConfigListTest(AdminBase):
         res = self.run_bin('config_list', '-i', self.write(
             'syntax.cfg', u'x = (\n'), 'one')
         self.assertNotEqual(res.rc, 0)
-        self.assertIn(u'SyntaxError: invalid syntax', res.err)
+        # (Python 3 words the error differently)
+        self.assertIn(u"SyntaxError: '(' was never closed", res.err)
         res = self.run_bin('config_list', '-i',
                            os.path.join(self.tmpdir, 'missing'), 'one')
         self.assertNotEqual(res.rc, 0)
-        self.assertIn(u'IOError: [Errno 2] No such file or directory',
-                      res.err)
+        # (Python 3 names the subclass of IOError)
+        self.assertIn(u'FileNotFoundError: [Errno 2] No such file or '
+                      u'directory', res.err)
         res = self.run_bin('config_list', '-i', cfg, 'nosuch')
         self.assert_usage(res, 'config_list', u'No such list "nosuch"')
         self.assert_usage(self.run_bin('config_list', 'one'),
@@ -447,17 +508,25 @@ class ConfigListTest(AdminBase):
                       u"'lower'", res.err)
         self.assertEqual(self.list_config('one')['real_name'], 'One')
         # A file with a non-ASCII byte and no coding line.
-        res = self.run_bin('config_list', '-i', self.write(
-            'latin.cfg', b"description = 'caf\xe9'\n"), 'one')
+        latin = self.write('latin.cfg', b"description = 'caf\xe9'\n")
+        res = self.run_bin('config_list', '-i', latin, 'one')
         self.assertNotEqual(res.rc, 0)
-        self.assertIn(u"SyntaxError: Non-ASCII character '\\xe9'", res.err)
+        # (Python 3 reads a file without a coding line as UTF-8, and each
+        # version words the error its own way: the expected message is the
+        # one compiling the file with the same Python gives.)
+        compiled = self.run_cmd(['-c', COMPILE_ERROR, latin])
+        self.assertEqual(compiled.rc, 0, compiled.err)
+        self.assertTrue(compiled.out.strip(), compiled.err)
+        self.assertIn(u'\nSyntaxError: ' + compiled.out.strip(), res.err)
         # ...and with the coding line it works.
         res = self.run_bin('config_list', '-i', self.write(
             'latin2.cfg', b"# -*- coding: latin-1 -*-\n"
             b"description = 'caf\xe9'\n"), 'one')
         self.assertEqual(res.rc, 0, res.err)
-        self.assertEqual(self.list_config('one')['description'],
-                         b'caf\xe9')
+        # The list stores the bytes, as a byte string.
+        self.assertEqual(self.stored('one', 'description'), r"'caf\xe9'")
+        self.assertIn(b"\ndescription = 'caf\\xe9'\n",
+                      self.run_ok('config_list', '-o', '-', 'one').out_bytes)
 
 
 class WithlistTest(AdminBase):
@@ -570,11 +639,13 @@ def forget(mlist):
                           u'--all requires --run')
         res = self.withlist('-q', '-r', 'mmhelper.nosuch', 'test')
         self.assertEqual(res.rc, 1)
-        self.assertIn(u"AttributeError: 'module' object has no attribute "
+        # (the messages of Python 3)
+        self.assertIn(u"AttributeError: module 'mmhelper' has no attribute "
                       u"'nosuch'", res.err)
         res = self.withlist('-q', '-r', 'nosuchmodule.f', 'test')
         self.assertEqual(res.rc, 1)
-        self.assertIn(u'ImportError: No module named nosuchmodule', res.err)
+        self.assertIn(u"ModuleNotFoundError: No module named 'nosuchmodule'",
+                      res.err)
         self.assert_usage(self.withlist('-h'), 'withlist', rc=0,
                           stream='out')
 

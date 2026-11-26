@@ -5656,3 +5656,50 @@ class ArchivePython2Test(StorageTestCase):
         for label, values in self.result['orders']:
             with self.subTest(label):
                 self.assertEqual(values, self.orders[label])
+
+
+class Python2ReprTest(StorageTestCase):
+    """py2repr(), py2str() and load_objects(), which the commands of
+    bin/ use to show stored data as Python 2 showed it."""
+
+    def test_py2repr(self):
+        self.assertEqual(Storage.py2repr(b"it's \xe9"), '"it\'s \\xe9"')
+        self.assertEqual(Storage.py2repr('caf\xe9 €'),
+                         "u'caf\\xe9 \\u20ac'")
+        self.assertEqual(Storage.py2repr((b'a',)), "('a',)")
+        self.assertEqual(Storage.py2repr([1, (None, True), 1.5]),
+                         '[1, (None, True), 1.5]')
+        # Items sorted as Python 2 sorts them: None, numbers, strings.
+        self.assertEqual(Storage.py2repr({b'c': 1, 2: b'x', None: 0,
+                                          'b': [], b'a': 3}),
+                         "{None: 0, 2: 'x', 'a': 3, u'b': [], 'c': 1}")
+        self.assertEqual(Storage.py2repr(2**64), '18446744073709551616L')
+        self.assertEqual(Storage.py2repr(Storage.Instance(
+            'Mailman.Bouncer', '_BounceInfo', {'member': b'a@example.com',
+                                               'score': 1.0})).split(
+            '\n')[:2], ['<bounce info for member a@example.com',
+                        '        current score: 1.0'])
+
+    def test_py2str(self):
+        self.assertEqual(Storage.py2str(b'caf\xe9'), 'caf\udce9')
+        self.assertEqual(Storage.py2str('caf\xe9'), 'caf\xe9')
+        self.assertEqual(Storage.py2str(1e20), '1e+20')
+        self.assertEqual(Storage.py2str(3.0), '3.0')
+        self.assertEqual(Storage.py2str([b'a']), "['a']")
+
+    def test_load_objects(self):
+        self.assertEqual(Storage.load_objects(io.BytesIO(b''), marshal=True),
+                         [])
+        self.assertEqual(Storage.load_objects(io.BytesIO(
+            Storage.dumps_marshal({b'k': 1})), marshal=True), [{b'k': 1}])
+        self.assertEqual(list(Storage.load_objects(io.BytesIO(
+            Storage.dumps_pickle(1, 1) + Storage.dumps_pickle(b'x', 1)))),
+            [1, b'x'])
+        from Mailman import Message
+        msg = Message.message_from_bytes(b'Subject: s\n\nbody\n')
+        objects = Storage.load_objects(io.BytesIO(
+            Storage.dumps_queue_message(msg) +
+            Storage.dumps_queue_metadata({'listname': 'test'})))
+        self.assertEqual(len(objects), 2)
+        self.assertEqual(objects[0]['subject'], 's')
+        self.assertEqual(objects[1][b'listname'], b'test')

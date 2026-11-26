@@ -24,7 +24,6 @@ from __future__ import print_function
 import os
 import sys
 import base64
-import codecs
 import datetime
 import optparse
 
@@ -34,6 +33,7 @@ import paths
 from Mailman import Defaults
 from Mailman import Errors
 from Mailman import MemberAdaptor
+from Mailman import Storage
 from Mailman import Utils
 from Mailman import mm_cfg
 from Mailman.MailList import MailList
@@ -69,6 +69,29 @@ TYPES = {
 
 
 
+def py2unicode(value):
+    # unicode(value) as Python 2 gives it, for a value in the raw form of
+    # Mailman.Storage: a byte string outside ASCII raises
+    # UnicodeDecodeError.
+    if isinstance(value, bytes):
+        return value.decode('ascii')
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return Storage.py2repr(value)
+    return str(value)
+
+
+def raw_str(s):
+    # The Python 2 bytes of a str that holds its non-ASCII bytes as
+    # surrogate escapes.
+    try:
+        return s.encode('ascii', 'surrogateescape')
+    except UnicodeEncodeError:
+        return s
+
+
+
 class Indenter:
     def __init__(self, fp, indentwidth=4):
         self._fp     = fp
@@ -103,7 +126,7 @@ class XMLDumper(object):
             if v is None:
                 v = ''
             else:
-                v = escape(str(v))
+                v = escape(py2unicode(v))
             attrs.append('%s="%s"' % (k, v))
         return SPACE.join(attrs)
 
@@ -147,11 +170,11 @@ class XMLDumper(object):
         if _value is None:
             print('<%s%s/>' % (_name, attrs), file=self._fp)
         else:
-            value = escape(unicode(_value))
+            value = escape(py2unicode(_value))
             print('<%s%s>%s</%s>' % (_name, attrs, value, _name),
                   file=self._fp)
 
-    def _do_list_categories(self, mlist, k, subcat=None):
+    def _do_list_categories(self, mlist, stored, k, subcat=None):
         is_converted = bool(getattr(mlist, 'use_dollar_strings', False))
         info = mlist.GetConfigInfo(k, subcat)
         label, gui = mlist.GetConfigCategories()[k]
@@ -167,16 +190,26 @@ class XMLDumper(object):
             vtype = data[1]
             # Munge the value based on its type
             value = None
+            # The values have the types that Python 2 gave them (see
+            # Storage.stored_values()).
             if hasattr(gui, 'getValue'):
                 value = gui.getValue(mlist, vtype, varname, data[2])
+                if isinstance(value, str):
+                    value = Utils.encode_text(
+                        value, Utils.GetCharSet(mlist.preferred_language))
             if value is None:
-                value = getattr(mlist, varname)
+                value = stored.get(varname, getattr(mlist, varname))
             # Do %-string to $-string conversions if the list hasn't already
             # been converted.
             if varname == 'use_dollar_strings':
                 continue
             if not is_converted and varname in DOLLAR_STRINGS:
-                value = Utils.to_dollar(value)
+                if isinstance(value, bytes):
+                    value = Utils.to_dollar(value.decode(
+                        'ascii', 'surrogateescape')).encode(
+                        'ascii', 'surrogateescape')
+                else:
+                    value = Utils.to_dollar(value)
             widget_type = TYPES[vtype]
             if isinstance(value, list):
                 self._push_element('option', name=varname, type=widget_type)
@@ -187,38 +220,41 @@ class XMLDumper(object):
                 self._element('option', value, name=varname, type=widget_type)
 
     def _dump_list(self, mlist, password_scheme):
+        stored = Storage.stored_values(mlist)
+        charset = Storage.config_charset(mlist.preferred_language)
         # Write list configuration values
         self._push_element('list', name=mlist._internal_name)
         self._push_element('configuration')
         self._element('option',
-                      mlist.preferred_language,
+                      stored['preferred_language'],
                       name='preferred_language',
                       type='string')
         self._element('option',
-                      mlist.password,
+                      stored['password'],
                       name='password',
                       type='string')
         for k in mm_cfg.ADMIN_CATEGORIES:
             subcats = mlist.GetConfigSubCategories(k)
             if subcats is None:
-                self._do_list_categories(mlist, k)
+                self._do_list_categories(mlist, stored, k)
             else:
                 for subcat in [t[0] for t in subcats]:
-                    self._do_list_categories(mlist, k, subcat)
+                    self._do_list_categories(mlist, stored, k, subcat)
         self._pop_element('configuration')
         # Write membership
         self._push_element('roster')
         digesters = set(mlist.getDigestMemberKeys())
         for member in sorted(mlist.getMembers()):
-            attrs = dict(id=member)
+            key = raw_str(member)
+            attrs = dict(id=key)
             cased = mlist.getMemberCPAddress(member)
             if cased != member:
-                attrs['original'] = cased
+                attrs['original'] = raw_str(cased)
             self._push_element('member', **attrs)
-            self._element('realname', mlist.getMemberName(member))
+            self._element('realname', stored['usernames'].get(key))
             self._element('password',
-                          password_scheme(mlist.getMemberPassword(member)))
-            self._element('language', mlist.getMemberLanguage(member))
+                          password_scheme(stored['passwords'].get(key)))
+            self._element('language', raw_str(mlist.getMemberLanguage(member)))
             # Delivery status, combined with the type of delivery
             attrs = {}
             status = mlist.getDeliveryStatus(member)
@@ -255,7 +291,7 @@ class XMLDumper(object):
             else:
                 self._push_element('topics')
                 for topic in topics:
-                    self._element('topic', topic)
+                    self._element('topic', Utils.encode_text(topic, charset))
                 self._pop_element('topics')
             self._pop_element('member')
         self._pop_element('roster')
@@ -286,20 +322,25 @@ def no_password(password):
     return '{NONE}'
 
 
+# The passwords are byte strings (or, from old lists, unicode) as Python 2
+# stored them (see Storage.stored_values()).
+
 def plaintext_password(password):
+    if isinstance(password, bytes):
+        return b'{PLAIN}' + password
     return '{PLAIN}' + password
 
 
 def sha_password(password):
     h = Utils.sha_new(password)
-    return '{SHA}' + base64.b64encode(h.digest())
+    return b'{SHA}' + base64.b64encode(h.digest())
 
 
 def ssha_password(password):
     salt = os.urandom(SALT_LENGTH)
     h = Utils.sha_new(password)
     h.update(salt)
-    return '{SSHA}' + base64.b64encode(h.digest() + salt)
+    return b'{SSHA}' + base64.b64encode(h.digest() + salt)
 
 
 SCHEMES = {
@@ -361,10 +402,13 @@ def main():
 
     if opts.outputfile in (None, '-'):
         # This will fail if there are characters in the output incompatible
-        # with stdout.
+        # with stdout: as with Python 2, the encoding of a terminal, ASCII
+        # for a pipe or a file.
         fp = sys.stdout
+        if not fp.isatty():
+            fp.reconfigure(encoding='ascii', errors='strict')
     else:
-        fp = codecs.open(opts.outputfile, 'w', 'utf-8')
+        fp = open(opts.outputfile, 'w', encoding='utf-8')
 
     try:
         dumper = XMLDumper(fp)

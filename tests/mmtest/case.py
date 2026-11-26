@@ -15,10 +15,31 @@ import unittest
 
 from mmtest import env
 from mmtest.env import PYTHON
-from mmtest.compat import to_bytes, to_text
+from mmtest.compat import PY2, to_bytes, to_text
 from mmtest.smtpsink import SMTPSink
 
 Result = collections.namedtuple('Result', 'rc out err out_bytes')
+
+
+def py2_literal(value):
+    """repr(value) as Python 2 writes it: text as a u'' literal, which
+    config_list stores as unicode, and bytes as a str literal, which it
+    stores as a byte string."""
+    if PY2:
+        return repr(value)
+    if isinstance(value, str):
+        return u'u' + repr(value)
+    if isinstance(value, list):
+        return u'[%s]' % u', '.join(py2_literal(v) for v in value)
+    if isinstance(value, tuple):
+        if len(value) == 1:
+            return u'(%s,)' % py2_literal(value[0])
+        return u'(%s)' % u', '.join(py2_literal(v) for v in value)
+    if isinstance(value, dict):
+        return u'{%s}' % u', '.join(
+            u'%s: %s' % (py2_literal(k), py2_literal(v))
+            for k, v in value.items())
+    return repr(value)
 
 
 class MailmanTestCase(unittest.TestCase):
@@ -89,7 +110,7 @@ class MailmanTestCase(unittest.TestCase):
         bin/config_list -i."""
         lines = [u'# -*- coding: utf-8 -*-']
         for key in sorted(attrs):
-            lines.append(u'%s = %s' % (key, repr(attrs[key])))
+            lines.append(u'%s = %s' % (key, py2_literal(attrs[key])))
         fd, path = tempfile.mkstemp(suffix='.py')
         try:
             with os.fdopen(fd, 'wb') as f:
