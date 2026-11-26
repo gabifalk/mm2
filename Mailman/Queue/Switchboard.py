@@ -104,17 +104,33 @@ class Switchboard:
         return self.__whichq
 
     def enqueue(self, _msg, _metadata={}, **_kws):
+        # Always stored as its text (Python 2's _plaintext), which Mailman
+        # on Python 2 can parse back.
+        return self._enqueue(Storage.dumps_queue_message(_msg), _metadata,
+                             _kws)
+
+    def enqueue_stored(self, path, _metadata={}, **_kws):
+        # Enqueue the stored message (the first pickle) of the entry in path
+        # as is, with new metadata.
+        fp = open(path, 'rb')
+        try:
+            Storage.load_pickle(fp)
+            end = fp.tell()
+            fp.seek(0)
+            msgsave = fp.read(end)
+        finally:
+            fp.close()
+        return self._enqueue(msgsave, _metadata, _kws)
+
+    def _enqueue(self, msgsave, _metadata, _kws):
         # Calculate the SHA hexdigest of the message to get a unique base
         # filename.  We're also going to use the digest as a hash into the set
         # of parallel qrunner processes.
         data = _metadata.copy()
         data.update(_kws)
         listname = data.get('listname', '--nolist--')
-        # Get some data for the input to the sha hash.  The message is
-        # always stored as its text (Python 2 did that for _plaintext):
-        # Mailman 2.1 on Python 2 parses it back into the same message.
+        # Get some data for the input to the sha hash
         now = time.time()
-        msgsave = Storage.dumps_queue_message(_msg)
         hashfood = (msgsave + listname.encode('ascii', 'surrogateescape') +
                     repr(now).encode('ascii'))
         # Encode the current time into the file name for FIFO sorting in
