@@ -20,7 +20,6 @@
 import os
 import re
 import time
-import pickle
 
 from email.mime.text import MIMEText
 from email.mime.message import MIMEMessage
@@ -29,6 +28,7 @@ from email.utils import parseaddr
 from Mailman import mm_cfg
 from Mailman import Utils
 from Mailman import LockFile
+from Mailman import Storage
 from Mailman.Errors import NotAMemberError
 from Mailman.Message import UserNotification
 from Mailman.Bouncer import _BounceInfo
@@ -91,8 +91,8 @@ class BounceMixin:
             finally:
                 os.umask(omask)
         for addr in addrs:
-            pickle.dump((listname, addr, today, msg),
-                         self._bounce_events_fp, 1)
+            Storage.dump_bounce_event((listname, addr, today, msg),
+                                      self._bounce_events_fp)
         self._bounce_events_fp.flush()
         os.fsync(self._bounce_events_fp.fileno())
         self._bouncecnt += len(addrs)
@@ -104,13 +104,22 @@ class BounceMixin:
         # records by listname for more efficient processing.
         events = {}
         self._bounce_events_fp.seek(0)
+        records = Storage.load_pickles(self._bounce_events_fp)
         while True:
+            # The events after one that cannot be read are lost with it:
+            # the file cannot be read beyond it.
             try:
-                listname, addr, day, msg = pickle.load(self._bounce_events_fp)
-            except ValueError as e:
-                syslog('bounce', 'Error reading bounce events: %s', e)
-            except EOFError:
+                raw = next(records)
+            except StopIteration:
                 break
+            except (Storage.CorruptDataError, MemoryError) as e:
+                syslog('bounce', 'Error reading bounce events: %s', e)
+                break
+            try:
+                listname, addr, day, msg = Storage.bounce_event_from_raw(raw)
+            except Storage.CorruptDataError as e:
+                syslog('bounce', 'Error reading bounce events: %s', e)
+                continue
             events.setdefault(listname, []).append((addr, day, msg))
         # Now register all events sorted by list
         for listname in events.keys():

@@ -2862,3 +2862,311 @@ def load_pending_subscriptions(fp):
             record.append(x)
         db[key] = tuple(record)
     return db
+
+
+# =====================================================================
+# Queue files: queue entries and bounce events
+#
+# A queue entry holds two pickles: the message, then a dict of metadata.
+# 2.1.39 pickled a message object at protocol 1 or its text at protocol
+# 0; this always writes the text at protocol 0 (_parsemsg true).
+# Header objects in the metadata (CookHeaders' origsubj etc.) are
+# written as the text str() gave in Python 2.  Writing never refuses
+# text, so that no message gets lost in the queues.
+#
+# Bounce events are a stream of (listname, address, (y, m, d), message)
+# tuples at protocol 1.
+
+__all__ += ['bounce_event_from_raw', 'dump_bounce_event',
+            'dumps_queue_message', 'dumps_queue_metadata',
+            'load_queue_entry', 'queue_metadata_from_raw',
+            'queue_metadata_to_raw']
+
+# 2.1.39 nests metadata no deeper than 2.
+_QUEUE_DEPTH = 100
+
+
+_RAW_BYTES = re.compile('([\udc80-\udcff]+)')
+
+
+class _Charset:
+    # A charset name, or a function giving one, called lazily; UTF-8
+    # when there is none or no codec for it.
+    def __init__(self, charset):
+        self.charset = charset
+
+    def get(self):
+        charset = self.charset
+        if callable(charset):
+            try:
+                charset = charset()
+            except Exception:
+                charset = None
+        try:
+            charset = codecs.lookup(charset).name if charset else 'utf-8'
+        except LookupError:
+            charset = 'utf-8'
+        self.charset = charset
+        return charset
+
+
+def _mixed_text_bytes(value, charset):
+    # Text mixing surrogate escapes with other non-ASCII characters
+    # (Python 2 had a byte string there): raw bytes as they are, the
+    # rest in charset, falling back to UTF-8.
+    out = []
+    for i, part in enumerate(_RAW_BYTES.split(value)):
+        if i % 2:
+            out.append(part.encode('ascii', 'surrogateescape'))
+            continue
+        try:
+            out.append(part.encode(charset.get()))
+        except UnicodeEncodeError:
+            for c in part:
+                try:
+                    out.append(c.encode(charset.get()))
+                except UnicodeEncodeError:
+                    out.append(c.encode('utf-8', 'surrogatepass'))
+    return b''.join(out)
+
+
+def _queue_text_to_raw(value, charset):
+    # Never fails.
+    try:
+        return value.encode('ascii', 'surrogateescape')
+    except UnicodeEncodeError:
+        pass
+    if _has_surrogates(value):
+        return _mixed_text_bytes(value, charset)
+    return str(value)
+
+
+# Python 2's email.header.Header folded at 76 columns, Python 3's folds
+# at 78.
+_PY2_MAXLINELEN = 76
+_CHARSET_STATE = ('input_charset', 'header_encoding', 'body_encoding',
+                  'output_charset', 'input_codec', 'output_codec')
+
+
+_HEADER_ATTRIBUTES = ('_chunks', '_maxlinelen', '_headerlen',
+                      '_continuation_ws')
+# Whether Python 3's Header has the attributes _py2_header_text() reads:
+# None until it is first used.
+_header_attributes_ok = None
+
+
+def _py2_header_text(h):
+    # Turn a Python 3 Header into the text that str() gave in Python 2 of
+    # a Header built with the same arguments: Python 3's Header joins the
+    # chunks and folds the lines otherwise (a space more between chunks,
+    # a longer line), so its chunks are encoded with Python 2.7's
+    # algorithm (_Py2Header), each as the bytes Python 2 kept for it, in
+    # the output codec of its charset.  A Header made with the default
+    # line length gets Python 2's default.  This reads private attributes
+    # of Python 3's Header; where they are missing, or the Header holds
+    # what that algorithm cannot take, Python 3's own encode() is used,
+    # and logged, but for chunks in unknown-8bit, which Python 2 did not
+    # have.
+    global _header_attributes_ok
+    import email.header
+    from Mailman.Logging.Syslog import syslog
+    if _header_attributes_ok is None:
+        _header_attributes_ok = all(hasattr(h, name)
+                                    for name in _HEADER_ATTRIBUTES)
+        if not _header_attributes_ok:
+            syslog('error', 'email.header.Header has not got the attributes '
+                   '%s: Header values in queue metadata are written as '
+                   'Python 3 encodes them', ', '.join(_HEADER_ATTRIBUTES))
+    if not _header_attributes_ok:
+        return h.encode()
+    if any(str(charset) == 'unknown-8bit' for text, charset in h._chunks):
+        return h.encode()
+    try:
+        chunks = []
+        for text, charset in h._chunks:
+            state = {}
+            for name in _CHARSET_STATE:
+                v = getattr(charset, name)
+                state[name] = v.encode('ascii') if type(v) is str else v
+            codec = charset.output_codec or 'us-ascii'
+            if type(text) is str:
+                text = text.encode(codec, 'surrogateescape')
+            chunks.append((text, _Py2Charset(
+                Instance('email.charset', 'Charset', state))))
+        maxlinelen = h._maxlinelen
+        if maxlinelen == email.header.MAXLINELEN:
+            maxlinelen = _PY2_MAXLINELEN
+        cws = h._continuation_ws
+        text = _Py2Header(chunks, maxlinelen - h._headerlen,
+                          maxlinelen - len(cws.replace('\t', ' ' * 8)),
+                          cws.encode('ascii')).encode()
+        return text.decode('ascii', 'surrogateescape')
+    except Exception as e:
+        syslog('error', 'Header %s in queue metadata written as Python 3 '
+               'encodes it: %s: %s', _short(h.encode()),
+               e.__class__.__name__, e)
+        return h.encode()
+
+
+def _queue_to_raw(value, memo, depth, where, charset):
+    # Shared values are converted once, by id (value keeps them alive).
+    from email.header import Header
+    t = type(value)
+    if t in (type(None), bool, int, float, bytes):
+        return value
+    if isinstance(value, str):
+        if id(value) not in memo:
+            memo[id(value)] = _queue_text_to_raw(value, charset)
+        return memo[id(value)]
+    if isinstance(value, Header):
+        return _queue_text_to_raw(_py2_header_text(value), charset)
+    if id(value) in memo:
+        return memo[id(value)]
+    if depth >= _QUEUE_DEPTH:
+        raise ValueError('cannot store %s: nested deeper than %d levels'
+                         % (where, _QUEUE_DEPTH))
+    depth += 1
+    if t is list:
+        raw = [_queue_to_raw(x, memo, depth, where, charset) for x in value]
+    elif t is tuple:
+        raw = tuple([_queue_to_raw(x, memo, depth, where, charset)
+                     for x in value])
+    elif t is dict:
+        raw = {}
+        for k, v in value.items():
+            item = '%s, key %s' % (where, _short(k))
+            rk = _queue_to_raw(k, memo, depth, item, charset)
+            if rk in raw:
+                from Mailman.Logging.Syslog import syslog
+                syslog('error', 'queue metadata (%s): keys stored as the '
+                       'same string, the later one kept', item)
+            raw[rk] = _queue_to_raw(v, memo, depth, item, charset)
+    else:
+        raise TypeError('cannot store a %s in queue metadata (%s)'
+                        % (t.__name__, where))
+    memo[id(value)] = raw
+    return raw
+
+
+def queue_metadata_to_raw(data, charset=None):
+    """Return the raw form of the metadata dict data, as 2.1.39 stores it.
+
+    A str is written as bytes if ASCII plus surrogate escapes, as
+    unicode otherwise; text mixing both is written as bytes, the other
+    characters in charset (a name, or a function called lazily) or UTF-8.
+    Of two keys written as the same string the later one is kept and
+    logged.  Text is never refused; other types raise TypeError.
+    """
+    if type(data) is not dict:
+        raise TypeError('queue metadata must be a dict, not %s'
+                        % type(data).__name__)
+    return _queue_to_raw(data, {}, 0, 'metadata', _Charset(charset))
+
+
+def dumps_queue_metadata(data, protocol=0, charset=None):
+    return dumps_pickle(queue_metadata_to_raw(data, charset), protocol)
+
+
+def _queue_from_raw(raw, memo, depth):
+    t = type(raw)
+    if t is bytes:
+        if id(raw) not in memo:
+            memo[id(raw)] = raw.decode('ascii', 'surrogateescape')
+        return memo[id(raw)]
+    if t in (str, type(None), bool, int, float):
+        return raw
+    if isinstance(raw, Instance):
+        if (raw.module, raw.name) not in _HEADER_CLASSES:
+            raise CorruptDataError('%s.%s in queue metadata'
+                                   % (raw.module, raw.name))
+        return _Py2Header.from_state(raw).encode().decode(
+            'ascii', 'surrogateescape')
+    if id(raw) in memo:
+        return memo[id(raw)]
+    if depth >= _QUEUE_DEPTH:
+        raise CorruptDataError('queue metadata nested deeper than %d levels'
+                               % _QUEUE_DEPTH)
+    depth += 1
+    if t is list:
+        value = [_queue_from_raw(x, memo, depth) for x in raw]
+    elif t is tuple:
+        value = tuple([_queue_from_raw(x, memo, depth) for x in raw])
+    elif t is dict:
+        value = {}
+        for k, v in raw.items():
+            value[_queue_from_raw(k, memo, depth)] = _queue_from_raw(
+                v, memo, depth)
+    else:
+        raise CorruptDataError('%s in queue metadata' % _short(raw))
+    memo[id(raw)] = value
+    return value
+
+
+def queue_metadata_from_raw(raw):
+    """Return the metadata dict for its raw form (from a queue entry or a
+    pre-2.1.5 .db file): byte strings as str with surrogate escapes, a
+    Python 2 Header as its text.  Raises CorruptDataError.
+    """
+    if type(raw) is not dict:
+        raise CorruptDataError('queue metadata %s is not a dict'
+                               % _short(raw))
+    try:
+        return _queue_from_raw(raw, {}, 0)
+    except RecursionError as e:
+        raise CorruptDataError('queue metadata nested too deeply for the '
+                               'stack') from e
+
+
+def dumps_queue_message(msg):
+    """Return the message of a queue entry, a message or its text, pickled
+    as its text (a Python 2 str) at protocol 0.
+
+    A str is written as UTF-8 with surrogate escapes as their bytes, as
+    the mail scripts decode their input.
+    """
+    if type(msg) is bytes:
+        text = msg
+    elif isinstance(msg, str):
+        try:
+            text = msg.encode('utf-8', 'surrogateescape')
+        except UnicodeEncodeError:
+            text = _mixed_text_bytes(msg, _Charset('utf-8'))
+    else:
+        text = message_to_raw(msg)
+    return dumps_pickle(text, 0)
+
+
+def load_queue_entry(fp):
+    """Read a queue entry from the binary file fp: return (msg, data).
+
+    fp is left after the second pickle.  Raises CorruptDataError, also
+    for an entry without metadata (pre-2.1.5 .pck files).
+    """
+    rawmsg = load_pickle(fp)
+    data = queue_metadata_from_raw(load_pickle(fp))
+    if type(rawmsg) is str:
+        rawmsg = rawmsg.encode('ascii', 'surrogateescape')
+    return message_from_raw(rawmsg), data
+
+
+def dump_bounce_event(event, fp):
+    """Append event, (listname, address, (year, month, day), msg), to the
+    binary file fp."""
+    listname, addr, day, msg = event
+    charset = _Charset(None)
+    raw = (_queue_text_to_raw(listname, charset),
+           _queue_text_to_raw(addr, charset), tuple(day),
+           message_to_raw(msg))
+    fp.write(dumps_pickle(raw, 1))
+
+
+def bounce_event_from_raw(raw):
+    """Return (listname, address, (year, month, day), msg) for the raw
+    form of a bounce event.  Raises CorruptDataError."""
+    if type(raw) is not tuple or len(raw) != 4:
+        raise CorruptDataError('bounce event %s' % _short(raw))
+    listname, addr, day, msg = raw
+    if (type(day) is not tuple or len(day) != 3
+            or [type(x) for x in day] != [int] * 3):
+        raise CorruptDataError('bounce event day %s' % _short(day))
+    return (_text(listname), _text(addr), day, message_from_raw(msg))

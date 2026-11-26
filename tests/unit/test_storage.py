@@ -3648,3 +3648,666 @@ class PendingPython2Test(UnitTestCase):
         self.assertEqual(self.result['cases'],
                          [[label, mod, 'same'] for label in ('written', 'list')
                           for mod in ('cPickle', 'pickle')])
+
+
+# =====================================================================
+# Queue files: queue entries and bounce events
+
+def queue_fixtures():
+    """[(label, data)] of every file in the queues of the fixtures, the
+    text .msg files of 2.0 and 2.1.3 included."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(OLDFMT):
+        dirnames.sort()
+        for fn in sorted(filenames):
+            path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(path, OLDFMT)
+            if rel.startswith('qfiles-'):
+                with open(path, 'rb') as fp:
+                    out.append(('oldfmt/' + rel, fp.read()))
+    for fn in sorted(os.listdir(UPGRADE)):
+        if not fn.endswith('.tar.gz'):
+            continue
+        release = fn[:-len('.tar.gz')]
+        with tarfile.open(os.path.join(UPGRADE, fn), 'r:gz') as tar:
+            for member in tar.getmembers():
+                if member.isfile() and member.name.startswith('qfiles/'):
+                    out.append((release + '/' + member.name,
+                                tar.extractfile(member).read()))
+    return out
+
+
+def queue_fixture(label):
+    for name, data in queue_fixtures():
+        if name == label:
+            return data
+    raise KeyError(label)
+
+
+# The metadata of every queue entry of the fixtures as 2.1.39 finds it
+# under Python 2.7 (cPickle.load() of the second pickle of a .pck or
+# .bak file, marshal.load() of a .db file), as text.
+QUEUE_METADATA = {
+    '2.1.14/qfiles/in/1795539662.92458+'
+    'aea4df5a7164bec4715a91d489ec64b7bef027f8.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539662.92458, 'tolist': 1, 'version': 3},
+    '2.1.14/qfiles/shunt/1795539662.860945+'
+    '2733da11839ab952c27889c76e5cd8d8e6945665.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539662.860945, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.14/inst-2.1.14/qfiles/in'},
+    '2.1.20/qfiles/in/1795539677.187267+'
+    'b03027748e969c5f8907dd5f579c77baa42b74af.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539677.187267, 'tolist': 1, 'version': 3},
+    '2.1.20/qfiles/shunt/1795539677.107585+'
+    'cf9162cdbc4edb7a2294c7ab943fa91454304060.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539677.107585, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.20/inst-2.1.20/qfiles/in'},
+    '2.1.29/qfiles/in/1795539677.752969+'
+    'f14c50f3e9e1d9758aeaad4460a3433fc5294e3f.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539677.752969, 'tolist': 1, 'version': 3},
+    '2.1.29/qfiles/shunt/1795539677.668343+'
+    '16c014cc03a6a5955ac34bbd0f14480f977acb2a.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539677.668343, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.29/inst-2.1.29/qfiles/in'},
+    # 2.1.3 kept the metadata in a marshalled .db file next to the
+    # message, the received time as its repr().
+    '2.1.3/qfiles/in/1795539663.073048+'
+    '11d8a33d1c4074b74aa7e21c61f52edea7ecbabf.db':
+        {'listname': 'russian', 'received_time': '1795539663.073048',
+         'tolist': 1, 'version': 3},
+    '2.1.3/qfiles/shunt/1795539663.024691+'
+    'da74b9981e929eacc9fac1bc084a1adc71ea04e3.db':
+        {'listname': 'plain', 'received_time': '1795539663.024691',
+         'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.3/inst-2.1.3/qfiles/in'},
+    '2.1.33/qfiles/in/1795539677.787861+'
+    'eb7f03391307bd027df629c65111ba7e4ff59cb8.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539677.787861, 'tolist': 1, 'version': 3},
+    '2.1.33/qfiles/shunt/1795539677.7026+'
+    'e4c69382c60fd65230f247b807c48160472c89f4.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539677.7026, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.33/inst-2.1.33/qfiles/in'},
+    '2.1.39/qfiles/in/1795539677.782488+'
+    '5683d050dc9856d39a66019fa0dc167175eea5ac.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539677.782488, 'tolist': 1, 'version': 3},
+    '2.1.39/qfiles/shunt/1795539677.696217+'
+    '118875999bd8ab895c478462a0a3a5986acfa3f1.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539677.696217, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.39/inst-2.1.39/qfiles/in'},
+    '2.1.5/qfiles/in/1795539663.572685+'
+    'de7b6fa0d60be83822376c4d97b881980b9834b6.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539663.572685, 'tolist': 1, 'version': 3},
+    '2.1.5/qfiles/shunt/1795539663.523875+'
+    '4e90bc82963c44678698653533224cad99ac3b4a.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539663.523875, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.5/inst-2.1.5/qfiles/in'},
+    '2.1.9/qfiles/in/1795539663.719502+'
+    '14f3cab099974c3f60a36b2c64c78520d843f264.pck':
+        {'_parsemsg': True, 'listname': 'russian',
+         'received_time': 1795539663.719502, 'tolist': 1, 'version': 3},
+    '2.1.9/qfiles/shunt/1795539663.661583+'
+    '42aab055a310cb08cece51073c970ed050b810f1.pck':
+        {'_parsemsg': False, 'listname': 'plain',
+         'received_time': 1795539663.661583, 'tolist': 1, 'version': 3,
+         'whichq': '/usr/src/tmp/t3/w2.1.9/inst-2.1.9/qfiles/in'},
+    'oldfmt/qfiles-2.0/48150b250e678ea7fffb9a53287d8aed95541744.db':
+        {'filebase': '48150b250e678ea7fffb9a53287d8aed95541744',
+         'listname': 'oldlist', 'tolist': 1, 'version': 2},
+    'oldfmt/qfiles-2.0/5b455ed1e5201291dd25d0ac92f5a6eeb040945e.db':
+        {'approved': 1,
+         'filebase': '5b455ed1e5201291dd25d0ac92f5a6eeb040945e',
+         'listname': 'oldlist',
+         'rejection-notice':
+             'Non-members are not allowed to post messages to this list.',
+         'tolist': 1, 'version': 2},
+    'oldfmt/qfiles-2.0/7870203e400325db87a5d83f4c04f578d9e59351.db':
+        {'deliver_until': 1012471200.0,
+         'filebase': '7870203e400325db87a5d83f4c04f578d9e59351',
+         'last_recip_count': 1, 'listname': 'oldlist',
+         'original_sender': 'alice@example.com',
+         'pipeline': ['SMTPDirect', 'AfterDelivery', 'Acknowledge'],
+         'recips': ['bob@example.com'], 'tolist': 1, 'version': 2},
+    'oldfmt/qfiles-2.1/out/1075000000.25+'
+    'd94c8027d9c2606f2383b6e15b5abf37aaca0b8d.db':
+        {'listname': 'oldlist', 'original_sender': 'alice@example.com',
+         'origsubj': 'Queued by Mailman 2.1.4',
+         'received_time': '1075000000.25',
+         'recips': ['alice@example.com', 'bob@example.com'], 'tolist': 1,
+         'version': 3},
+    'oldfmt/qfiles-2.1/out/1170000000.5+'
+    '079fa55b870cad637d01d1580d4837ffc29c9bab.bak':
+        {'_parsemsg': True, 'listname': 'oldlist',
+         'received_time': 1170000000.5, 'tolist': 1, 'version': 3},
+    'oldfmt/qfiles-2.1/virgin/1075000100.25+'
+    '362865f04b8b6f833a3e0252d32548571a87bb25.db':
+        {'listname': 'oldlist', 'nodecorate': 1,
+         'received_time': '1075000100.25', 'recips': ['bob@example.com'],
+         'reduced_list_headers': 1, 'version': 3},
+}
+
+
+def queue_message_reference(label):
+    """The text of the message of a queue entry of the fixtures as
+    Python 2's Mailman writes it, from py2msg/MANIFEST.txt."""
+    for name, srcs in py2msg_manifest():
+        if label in srcs:
+            return py2msg(name + '.txt')
+    raise KeyError(label)
+
+
+class QueueFixturesTest(StorageTestCase):
+    """Every queue file of the fixtures reads as the message and the
+    metadata that 2.1.39 finds in it."""
+
+    def test_entries(self):
+        entries = 0
+        for label, data in queue_fixtures():
+            if not label.endswith(('.pck', '.bak')):
+                continue
+            with self.subTest(label):
+                fp = io.BytesIO(data)
+                metalabel = label[:-4] + '.db'
+                if metalabel in QUEUE_METADATA:
+                    # Up to 2.1.4 the .pck file holds the message only:
+                    # 2.1.39 fails on it, and bin/update converts it.
+                    self.assertRaises(Storage.CorruptDataError,
+                                      Storage.load_queue_entry, fp)
+                    msg = Storage.message_from_raw(
+                        Storage.load_pickle(io.BytesIO(data)))
+                    meta = Storage.queue_metadata_from_raw(
+                        Storage.load_marshal(io.BytesIO(
+                            queue_fixture(metalabel))))
+                    metadata = QUEUE_METADATA[metalabel]
+                else:
+                    msg, meta = Storage.load_queue_entry(fp)
+                    metadata = QUEUE_METADATA[label]
+                    entries += 1
+                self.assertEqual(msg.as_stored_bytes(),
+                                 queue_message_reference(label))
+                self.assertTypedEqual(meta, metadata)
+        self.assertEqual(entries, 15)
+
+    def test_text_files(self):
+        # The .msg files of 2.0 and 2.1.3 hold the text of the message,
+        # which reads back as Python 2.7's Mailman writes it: as it is,
+        # but for the continuation lines of the headers, which start
+        # with a space.
+        found = 0
+        for label, data in queue_fixtures():
+            if label.endswith('.msg'):
+                with self.subTest(label):
+                    from Mailman import Message
+                    msg = Message.message_from_bytes(data)
+                    headers, sep, body = data.partition(b'\n\n')
+                    self.assertEqual(msg.as_stored_bytes(),
+                                     headers.replace(b'\n\t', b'\n ') +
+                                     sep + body)
+                    meta = Storage.queue_metadata_from_raw(
+                        Storage.loads_marshal(
+                            queue_fixture(label[:-4] + '.db')))
+                    self.assertTypedEqual(
+                        meta, QUEUE_METADATA[label[:-4] + '.db'])
+                    found += 1
+        self.assertEqual(found, 4)
+
+    def test_every_entry_has_its_metadata(self):
+        labels = {label for label, data in queue_fixtures()
+                  if label.endswith(('.pck', '.bak', '.db'))}
+        self.assertEqual(labels - set(QUEUE_METADATA),
+                         {label for label in labels
+                          if label[:-4] + '.db' in QUEUE_METADATA
+                          and label.endswith('.pck')})
+
+
+class QueueMetadataTest(StorageTestCase):
+    """Metadata are written as the plain values 2.1.39 stores and read
+    back as text."""
+
+    def header(self, *args, **kws):
+        from email.header import Header
+        return Header(*args, **kws)
+
+    def test_values_as_2139_stores_them(self):
+        data = {
+            'listname': 'u', 'received_time': 1234.5, 'version': 3,
+            'tolist': 1, 'approved': True, 'isdigest': False,
+            'deliver_until': None,
+            'recips': ['a@example.com', 'b\udce9@example.com'],
+            'undelivered': [['a@example.com'], ['b@example.com']],
+            'add-dup-header': {'a@example.com': True},
+            'rejection_notice': 'Gr\udcfc\udcdfe',
+            'realname': 'Grüße',
+            'pipeline': ['CookHeaders', 'ToOutgoing'],
+            'big': 2 ** 70,
+        }
+        raw = Storage.queue_metadata_to_raw(data)
+        self.assertTypedEqual(raw, {
+            b'listname': b'u', b'received_time': 1234.5, b'version': 3,
+            b'tolist': 1, b'approved': True, b'isdigest': False,
+            b'deliver_until': None,
+            b'recips': [b'a@example.com', b'b\xe9@example.com'],
+            b'undelivered': [[b'a@example.com'], [b'b@example.com']],
+            b'add-dup-header': {b'a@example.com': True},
+            b'rejection_notice': b'Gr\xfc\xdfe',
+            # Text that is not raw bytes: a unicode.
+            b'realname': 'Grüße',
+            b'pipeline': [b'CookHeaders', b'ToOutgoing'],
+            b'big': 2 ** 70,
+        })
+        self.assertTypedEqual(Storage.queue_metadata_from_raw(raw), data)
+        for protocol in (0, 1):
+            pk = Storage.dumps_queue_metadata(data, protocol)
+            self.assertEqual(protocol_of(pk), protocol)
+            self.assertTypedEqual(Storage.loads_pickle(pk), raw)
+
+    def test_header_values_are_stored_encoded(self):
+        subject = self.header('[Rich] Gr\xfc\xdfe', 'iso-8859-1',
+                              header_name='Subject')
+        ascii = self.header('[u] Hello', header_name='Subject')
+        frm = self.header('Ann via u', 'iso-8859-1')
+        data = {'origsubj': subject, 'stripped_subject': ascii,
+                'add_header': {'From': frm, 'Reply-To': 'u@example.com'}}
+        raw = Storage.queue_metadata_to_raw(data)
+        self.assertTypedEqual(raw, {
+            b'origsubj': subject.encode().encode('ascii'),
+            b'stripped_subject': b'[u] Hello',
+            b'add_header': {b'From': frm.encode().encode('ascii'),
+                            b'Reply-To': b'u@example.com'}})
+        self.assertEqual(raw[b'origsubj'],
+                         b'=?iso-8859-1?q?=5BRich=5D_Gr=FC=DFe?=')
+        # Read back as text.
+        self.assertTypedEqual(Storage.queue_metadata_from_raw(raw), {
+            'origsubj': '=?iso-8859-1?q?=5BRich=5D_Gr=FC=DFe?=',
+            'stripped_subject': '[u] Hello',
+            'add_header': {'From': frm.encode(),
+                           'Reply-To': 'u@example.com'}})
+
+    def test_python2_headers_are_read_as_their_text(self):
+        # Python 2 pickled the Header objects in the metadata; they read
+        # as the text str() gave of them in Python 2.
+        chunks = [(b'[Rich] ', charset_instance(b'us-ascii',
+                                                header_encoding=None,
+                                                body_encoding=None)),
+                  (b'Gr\xfc\xdfe', charset_instance())]
+        raw = {b'origsubj': header_instance(chunks),
+               b'add_header': {b'Cc': header_instance(
+                   [(b'x@example.com', charset_instance(
+                       b'us-ascii', header_encoding=None,
+                       body_encoding=None))])},
+               b'listname': 'u'}
+        self.assertTypedEqual(Storage.queue_metadata_from_raw(raw), {
+            'origsubj': '[Rich] =?iso-8859-1?q?Gr=FC=DFe?=',
+            'add_header': {'Cc': 'x@example.com'},
+            'listname': 'u'})
+
+    def test_values_that_are_not_stored(self):
+        for value in ({1, 2}, b'x'.decode, bytearray(b'x'),
+                      Storage.Instance('email.message', 'Message', {})):
+            with self.subTest(value=value):
+                self.assertRaises(TypeError, Storage.queue_metadata_to_raw,
+                                  {'key': value})
+        loop = []
+        loop.append(loop)
+        self.assertRaises(ValueError, Storage.queue_metadata_to_raw,
+                          {'key': loop})
+
+    def test_text_that_mixes_raw_bytes_with_other_characters(self):
+        # Only the port builds such text; it is written as a Python 2
+        # str: the raw bytes as they are, the other characters in the
+        # charset, or in UTF-8 where it cannot hold them.
+        value = 'Gr\udcfc\xdfe \u20ac \u5c71 \ud800'
+        latin1 = b'Gr\xfc\xdfe \xe2\x82\xac \xe5\xb1\xb1 \xed\xa0\x80'
+        utf8 = b'Gr\xfc\xc3\x9fe \xe2\x82\xac \xe5\xb1\xb1 \xed\xa0\x80'
+        for charset, want in (('iso-8859-1', latin1), (None, utf8),
+                              ('x-no-such-charset', utf8),
+                              ('iso-8859-15',
+                               b'Gr\xfc\xdfe \xa4 \xe5\xb1\xb1 '
+                               b'\xed\xa0\x80')):
+            with self.subTest(charset=charset):
+                raw = Storage.queue_metadata_to_raw(
+                    {'k': value, 'l': [value]}, charset)
+                self.assertTypedEqual(raw, {b'k': want, b'l': [want]})
+        # The charset can be found when it is needed, once.
+        calls = []
+
+        def find():
+            calls.append(1)
+            return 'iso-8859-1'
+        raw = Storage.queue_metadata_to_raw({'a': value, 'b': 'plain',
+                                             'c': value}, find)
+        self.assertEqual((raw[b'a'], raw[b'c'], calls), (latin1, latin1,
+                                                         [1]))
+        self.assertEqual(calls, [1])
+        Storage.queue_metadata_to_raw({'b': 'plain'}, find)
+        self.assertEqual(calls, [1])
+
+        def broken():
+            raise LookupError('no list')
+        self.assertEqual(Storage.queue_metadata_to_raw(
+            {'k': value}, broken), {b'k': utf8})
+        # The text of a message queued as text is UTF-8 with its raw
+        # bytes, as the mail scripts decode their input.
+        self.assertEqual(Storage.loads_pickle(Storage.dumps_queue_message(
+            'Subject: ' + value + '\n\n')), b'Subject: ' + utf8 + b'\n\n')
+
+    def test_shared_values_stay_shared(self):
+        shared = ['a@example.com']
+        value = [shared] * 3
+        raw = Storage.queue_metadata_to_raw({'k': value})
+        self.assertIs(raw[b'k'][0], raw[b'k'][2])
+        back = Storage.queue_metadata_from_raw(raw)
+        self.assertIs(back['k'][0], back['k'][1])
+        # Deeply shared data read from a file costs no more than its size.
+        deep = []
+        for i in range(60):
+            deep = [deep, deep]
+        back = Storage.queue_metadata_from_raw({b'k': deep})
+        self.assertEqual(len(back['k']), 2)
+
+    def test_what_is_not_metadata(self):
+        for raw in ([], b'x', None,
+                    {b'k': Storage.Instance('email.message', 'Message',
+                                            {})},
+                    {b'k': {1, 2}}):
+            with self.subTest(raw=raw):
+                self.assertRaises(Storage.CorruptDataError,
+                                  Storage.queue_metadata_from_raw, raw)
+        deep = []
+        for i in range(500):
+            deep = [deep]
+        self.assertRaises(Storage.CorruptDataError,
+                          Storage.queue_metadata_from_raw, {b'k': deep})
+
+
+class QueueSharedStringsTest(StorageTestCase):
+    """A string queue metadata refers to many times (a pickle writes it
+    once and refers to it again) is converted once, so that reading and
+    writing take memory in proportion to the file."""
+
+    BIG = b'B' * 10000
+
+    def test_queue_metadata(self):
+        data = Storage.queue_metadata_from_raw({b'x': [self.BIG] * 100,
+                                                b'y': self.BIG})
+        values = data['x'] + [data['y']]
+        self.assertEqual(values[0], 'B' * 10000)
+        self.assertTrue(all(v is values[0] for v in values),
+                        'the string is copied')
+        self.assertLess(len(Storage.dumps_queue_metadata(data)),
+                        2 * len(self.BIG))
+
+
+class QueueEntryTest(StorageTestCase):
+    """A queue entry: the text of the message and the metadata, two
+    pickles at protocol 0."""
+
+    TEXT = (b'From probe@example.org  Wed Nov 25 12:00:00 2026\n'
+            b'From: a@example.com\nSubject: Gr\xfc\xdfe\n\n'
+            b'From the body\n8-bit \xe9\n')
+
+    def message(self, text=TEXT):
+        from Mailman import Message
+        return Message.message_from_bytes(text)
+
+    def test_text_form(self):
+        msg = self.message()
+        pk = Storage.dumps_queue_message(msg)
+        # A Python 2 str at protocol 0: S'...'
+        self.assertTrue(pk.startswith(b"S'From probe@example.org "), pk)
+        self.assertEqual(protocol_of(pk), 0)
+        self.assertEqual(Storage.loads_pickle(pk), self.TEXT)
+        # Text given as such (queued with _plaintext) is stored as it is.
+        self.assertEqual(
+            Storage.loads_pickle(Storage.dumps_queue_message(
+                self.TEXT.decode('ascii', 'surrogateescape'))), self.TEXT)
+        self.assertEqual(Storage.loads_pickle(
+            Storage.dumps_queue_message(self.TEXT)), self.TEXT)
+
+    def test_round_trip(self):
+        data = {'listname': 'u', '_parsemsg': True, 'tolist': 1,
+                'recips': ['b\udce9@example.com']}
+        fp = io.BytesIO(Storage.dumps_queue_message(self.message()) +
+                        Storage.dumps_queue_metadata(data))
+        msg, back = Storage.load_queue_entry(fp)
+        self.assertEqual(msg.as_stored_bytes(), self.TEXT)
+        self.assertTypedEqual(back, data)
+        self.assertEqual(fp.tell(), len(fp.getvalue()))
+
+    def test_a_python3_str_is_text(self):
+        # pickle.dumps(str(msg), 0) of Python 3 stores a unicode.
+        import pickle
+        text = self.TEXT.decode('ascii', 'surrogateescape')
+        fp = io.BytesIO(pickle.dumps(text, 0) + Storage.dumps_queue_metadata(
+            {'_parsemsg': True}))
+        msg, data = Storage.load_queue_entry(fp)
+        self.assertEqual(msg.as_stored_bytes(), self.TEXT)
+
+    def test_unreadable_entries(self):
+        good = Storage.dumps_queue_message(self.message())
+        meta = Storage.dumps_queue_metadata({'_parsemsg': True})
+        for data in (b'', good, good + b'garbage', b'garbage' + meta,
+                     good + Storage.dumps_pickle([b'not a dict'], 0),
+                     Storage.dumps_pickle(5, 1) + meta,
+                     good[:-5] + meta):
+            with self.subTest(data=data):
+                self.assertRaises(Storage.CorruptDataError,
+                                  Storage.load_queue_entry, io.BytesIO(data))
+
+
+class BounceEventTest(StorageTestCase):
+    """The events of a bounce runner: (listname, address, day, message)
+    with the message as text, at protocol 1."""
+
+    def test_round_trip(self):
+        from Mailman import Message
+        text = b'From: a@example.com\nSubject: x\n\nbody \xe9\n'
+        msg = Message.message_from_bytes(text)
+        fp = io.BytesIO()
+        Storage.dump_bounce_event(('u', 'b\udce9@example.com',
+                                   (2026, 11, 25), msg), fp)
+        Storage.dump_bounce_event(('v', 'c@example.com', (2026, 11, 26),
+                                   msg), fp)
+        fp.seek(0)
+        pickles = split_pickles(fp.getvalue())
+        self.assertEqual([protocol_of(pk) for pk in pickles], [1, 1])
+        self.assertTypedEqual(Storage.loads_pickle(pickles[0]),
+                              (b'u', b'b\xe9@example.com', (2026, 11, 25),
+                               text))
+        events = [Storage.bounce_event_from_raw(raw)
+                  for raw in Storage.load_pickles(fp)]
+        self.assertEqual([e[:3] for e in events],
+                         [('u', 'b\udce9@example.com', (2026, 11, 25)),
+                          ('v', 'c@example.com', (2026, 11, 26))])
+        self.assertEqual(events[0][3].as_stored_bytes(), text)
+
+    def test_python2_events(self):
+        # A message object pickled by Python 2 reads as well.
+        raw = (b'u', b'a@example.com', (2026, 11, 25), message_instance())
+        listname, addr, day, msg = Storage.bounce_event_from_raw(raw)
+        self.assertEqual((listname, addr, day),
+                         ('u', 'a@example.com', (2026, 11, 25)))
+        self.assertEqual(msg['subject'], 'test')
+
+    def test_what_is_not_an_event(self):
+        msg = message_instance()
+        for raw in (None, (b'u', b'a', (2026, 11, 25)),
+                    [b'u', b'a', (2026, 11, 25), msg],
+                    (b'u', b'a', (2026, 11), msg),
+                    (b'u', b'a', (2026, 11, b'25'), msg),
+                    (b'u', 5, (2026, 11, 25), msg),
+                    (b'u', b'a', (2026, 11, 25), 5)):
+            with self.subTest(raw=raw):
+                self.assertRaises(Storage.CorruptDataError,
+                                  Storage.bounce_event_from_raw, raw)
+
+
+# Runs under Python 2.7 with its email package: pickles queue entries
+# with Header objects in the metadata, as 2.1.39 does, and says what
+# str() gives of each Header.
+PY2_HEADER_QUEUE_HELPER = r'''
+import cPickle, json, os, sys
+from email.header import Header
+
+class Message:
+    pass
+
+out = {}
+cases = {
+    'ascii': Header('[u] Hello', header_name='Subject'),
+    'latin1': Header('[Rich] Gr\xfc\xdfe', 'iso-8859-1',
+                     header_name='Subject'),
+    'two': Header('[Rich] ', 'us-ascii', header_name='Subject'),
+    'long': Header('\xe9' * 60 + ' ' + 'x' * 70, 'iso-8859-1',
+                   header_name='Subject', continuation_ws='\t'),
+}
+cases['two'].append('Gr\xfc\xdfe', 'iso-8859-1')
+for name, h in sorted(cases.items()):
+    data = {'listname': 'u', 'origsubj': h, 'stripped_subject': h,
+            'add_header': {'From': h}, '_parsemsg': True}
+    for protocol in (0, 1):
+        path = os.path.join(sys.argv[1], '%s-%d.pck' % (name, protocol))
+        fp = open(path, 'wb')
+        cPickle.dump('From: a@example.com\n\nbody\n', fp, protocol)
+        cPickle.dump(data, fp, protocol)
+        fp.close()
+    out[name] = str(h).decode('latin-1')
+json.dump(out, sys.stdout)
+'''
+
+
+# The Header objects CookHeaders builds: (chunks, header_name,
+# continuation_ws); the first chunk makes the Header, the others are
+# appended.
+COOKED_HEADERS = {
+    'ascii': ([('[u] Hello world', 'us-ascii')], 'Subject', ' '),
+    'ascii-long': ([('[u] ' + ' '.join('word%d' % i for i in range(40)),
+                     'us-ascii')], 'Subject', ' '),
+    'ascii-long-tab': ([('[u] ' + 'x' * 30 + ' ' + 'y' * 50 + ' ' +
+                         'z' * 40, 'us-ascii')], 'Subject', '\t'),
+    'prefixed-latin1': ([('[Rich] ', 'us-ascii'), ('', 'us-ascii'),
+                         ('Gr\xfc\xdfe aus Berlin', 'iso-8859-1')],
+                        'Subject', ' '),
+    'prefixed-re-latin1': ([('[Rich] ', 'us-ascii'), ('Re: ', 'us-ascii'),
+                            ('Gr\xfc\xdfe', 'iso-8859-1')], 'Subject', ' '),
+    'stripped-latin1': ([('', 'us-ascii'),
+                         ('Gr\xfc\xdfe aus Berlin', 'iso-8859-1')],
+                        'Subject', ' '),
+    'prefixed-utf8': ([('[ru] ', 'us-ascii'), ('', 'us-ascii'),
+                       ('\u041f\u0440\u0438\u0432\u0435\u0442 '
+                        '\u043c\u0438\u0440', 'utf-8')], 'Subject', ' '),
+    'prefixed-utf8-tab': ([('[ja] ', 'us-ascii'), ('', 'us-ascii'),
+                           ('\u5c71\u7530\u3055\u3093\u306e\u4ef6',
+                            'utf-8')], 'Subject', '\t'),
+    'long-latin1': ([('[Rich] ', 'us-ascii'), ('', 'us-ascii'),
+                     ('\xe9' * 60 + ' ' + 'x' * 70, 'iso-8859-1')],
+                    'Subject', ' '),
+    'long-utf8': ([('[ru] ', 'us-ascii'), ('', 'us-ascii'),
+                   ('\u041f\u0440\u0438\u0432\u0435\u0442 ' * 12,
+                    'utf-8')], 'Subject', ' '),
+    'from-latin1': ([('Ann M\xfcller via Rich', 'iso-8859-1')], None, ' '),
+    'reply-to': ([('Liste f\xfcr alles', 'iso-8859-1')], 'Reply-To', ' '),
+}
+
+# Runs under Python 2.7: str() of each Header of COOKED_HEADERS (read as
+# JSON from argv[1]), built from byte strings as CookHeaders does.
+PY2_COOKED_HEADER_HELPER = r'''
+import json, sys
+from email.header import Header
+out = {}
+for name, (chunks, hname, ws) in json.load(open(sys.argv[1])).items():
+    if hname is not None:
+        hname = str(hname)
+    (t, c) = chunks[0]
+    h = Header(t.encode(c), str(c), None, hname, str(ws))
+    for t, c in chunks[1:]:
+        h.append(t.encode(c), str(c))
+    out[name] = str(h).decode('latin-1')
+json.dump(out, sys.stdout)
+'''
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class CookedHeaderPython2Test(StorageTestCase):
+    """The Header objects that the port puts into metadata are written
+    as the text str() gave in Python 2 of the same Header."""
+
+    def test_header_text_as_in_python2(self):
+        from email.header import Header
+        tmp = tempfile.mkdtemp()
+        try:
+            job = os.path.join(tmp, 'headers.json')
+            with open(job, 'w') as fp:
+                json.dump(COOKED_HEADERS, fp)
+            helper = os.path.join(tmp, 'helper.py')
+            with open(helper, 'w') as fp:
+                fp.write(PY2_COOKED_HEADER_HELPER)
+            environ = dict(os.environ)
+            environ.pop('PYTHONPATH', None)
+            proc = subprocess.run([PYTHON2, '-E', '-s', helper, job],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=environ,
+                                  cwd=tmp, timeout=600)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        expected = json.loads(proc.stdout.decode())
+        self.assertEqual(sorted(expected), sorted(COOKED_HEADERS))
+        for name, (chunks, hname, ws) in sorted(COOKED_HEADERS.items()):
+            with self.subTest(name):
+                (t, c) = chunks[0]
+                h = Header(t, c, None, hname, ws)
+                for t, c in chunks[1:]:
+                    h.append(t, c)
+                raw = Storage.queue_metadata_to_raw({'origsubj': h})
+                self.assertEqual(raw[b'origsubj'],
+                                 expected[name].encode('latin-1'))
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class QueueHeaderPython2Test(StorageTestCase):
+    """The Header objects that 2.1.39 pickles into the metadata read as
+    the text str() gives of them in Python 2."""
+
+    def test_headers_read_as_python2_text(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            helper = os.path.join(tmp, 'helper.py')
+            with open(helper, 'w') as fp:
+                fp.write(PY2_HEADER_QUEUE_HELPER)
+            environ = dict(os.environ)
+            environ.pop('PYTHONPATH', None)
+            proc = subprocess.run([PYTHON2, '-E', '-s', helper, tmp],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=environ,
+                                  cwd=tmp, timeout=600)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+            expected = json.loads(proc.stdout.decode())
+            self.assertEqual(len(expected), 4)
+            for name, text in sorted(expected.items()):
+                text = text.encode('latin-1').decode('ascii',
+                                                     'surrogateescape')
+                for protocol in (0, 1):
+                    with self.subTest(name, protocol=protocol):
+                        path = os.path.join(tmp, '%s-%d.pck'
+                                            % (name, protocol))
+                        with open(path, 'rb') as fp:
+                            msg, data = Storage.load_queue_entry(fp)
+                        self.assertEqual(data, {
+                            'listname': 'u', 'origsubj': text,
+                            'stripped_subject': text,
+                            'add_header': {'From': text},
+                            '_parsemsg': True})
+        finally:
+            shutil.rmtree(tmp)
