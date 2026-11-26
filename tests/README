@@ -213,6 +213,32 @@ the pickles with it.  Its MANIFEST.txt says what each file is and how
 it was produced.
 
 
+Going back to Mailman 2.1.39
+----------------------------
+
+tests/e2e/test_python2_reads.py checks that an unmodified Mailman
+2.1.39 on Python 2.7 reads the data Mailman writes, as the values and
+types it would have stored itself.  It is skipped when /usr/bin/python2
+is missing.  mmtest/oldmailman.py builds 2.1.39 (commit 76a05766) for
+Python 2.7 with mkoldinst.py's build() into $BUILD/py2-2.1.39, once
+per build directory (gcc, autoconf and make are needed the first time);
+the file "built" there records the commit and a hash of mkoldinst.py
+and of the mm_cfg.py lines added, and the install is rebuilt when they
+change.
+
+The same actions (mmtest/py2reads.py) are played by 2.1.39 on its own
+lists and by Mailman on its lists, which are then copied into the
+2.1.39 install.  Each time 2.1.39's bin/dumpdb, bin/list_members,
+bin/show_qfiles, bin/withlist (running py2reads.dump, which writes
+every stored value with its Python 2 type), the moderator's approval,
+a bounce of the probe and its queue runners read the data, and the
+results of the two runs are compared.  Where an entry point (a CGI,
+bin/inject, a queue runner) does not work under Python 3 yet, the
+action makes the MailList calls of that entry point, the same on both
+sides; its docstring names the entry point.  The differences that are
+known are listed in the test with their values.
+
+
 Python 3 syntax check
 ---------------------
 
