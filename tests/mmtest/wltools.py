@@ -67,8 +67,6 @@ def member_info(mlist, address):
     import binascii
     from Mailman import mm_cfg
     from Mailman import MemberAdaptor
-    from Mailman import Storage
-    from Mailman import Utils
     names = ['Digests', 'DisableMime', 'DontReceiveOwnPosts',
              'AcknowledgePosts', 'ConcealSubscription',
              'SuppressPasswordReminder', 'ReceiveNonmatchingTopics',
@@ -87,20 +85,31 @@ def member_info(mlist, address):
     if name is None:
         print('name_type=None')
     else:
-        # The name as the list's configuration stores it: a Python 2 str
-        # (bytes) or unicode (str), as Storage.dumps_config() writes it.
-        key = Utils.lower_ascii(address)
-        config = {'preferred_language': mlist.preferred_language,
-                  'usernames': {key: name}}
-        stored = Storage.loads_pickle(Storage.dumps_config(
-            config, mlist._config_forms))
-        [raw] = stored[b'usernames'].values()
-        if isinstance(raw, bytes):
+        name = _stored_name(mlist, address, name)
+        if isinstance(name, bytes):
             print('name_type=str')
         else:
             print('name_type=unicode')
-            raw = raw.encode('utf-8')
-        print('name_hex=' + binascii.hexlify(raw).decode('ascii'))
+            name = name.encode('utf-8', 'surrogatepass')
+        print('name_hex=' + binascii.hexlify(name).decode('ascii'))
+
+
+def _stored_name(mlist, address, name):
+    """The name as config.pck holds it for Python 2: bytes for a str,
+    text for a unicode.  On Python 3 the name is text; what is written is
+    what Mailman.Storage writes for it, which keeps the form a name was
+    read in (the ConfigForms of the list) as long as it is unchanged."""
+    try:
+        from Mailman import Storage
+        dumps_config = Storage.dumps_config
+    except (ImportError, AttributeError):
+        return name
+    from Mailman import Utils
+    data = dumps_config({'preferred_language': mlist.preferred_language,
+                         'usernames': mlist.usernames},
+                        getattr(mlist, '_config_forms', None))
+    key = Utils.lower_ascii(address).encode('ascii', 'surrogateescape')
+    return Storage.loads_pickle(data)[b'usernames'].get(key, name)
 
 
 def add_raw_member(mlist, address, digest, text):

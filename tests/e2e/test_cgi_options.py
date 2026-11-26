@@ -1268,13 +1268,10 @@ class AddressFormTest(OptionsBase):
 
     def test_nonascii_realname(self):
         # The name the member is subscribed with is shown in the charset of
-        # the list.  Submitting a non-ASCII name makes options.py compare
-        # text with the stored bytes, which Python 2 warns about on stderr
-        # (the error log) and treats as "different": the name is stored
-        # again, as text instead of bytes (KNOWN-BUGS, entry 'Non-ASCII
-        # member name is always "changed" by the options form'); the
-        # warnings are counted below.
-        self.allow_errors = True
+        # the list.  Python 2 compared the submitted text with the stored
+        # bytes, warned about it in the error log and stored an unchanged
+        # name again as text; the port compares text with text, so an
+        # unchanged name changes nothing.
         for lang, charset, name, changed in (
                 ('de', 'iso-8859-1', u'J\xfcrgen M\xfcller',
                  u'Mitgliedsname erfolgreich ge\xe4ndert.'),
@@ -1293,11 +1290,11 @@ class AddressFormTest(OptionsBase):
             self.assertIn(u'member at example.com, ' + name, page.text)
             self.assert_page_golden('options_non_ascii_' + lang, page)
             self.assert_name(listname, name, charset)
-            # The unchanged form: still reported as a change.
+            # The unchanged form changes nothing.
             res = self.submit(page, 'change-of-address', cookies=cookies,
                               listname=listname, encoding=charset)
-            self.assertIn(changed, res.text)
-            self.assert_name(listname, name, charset, as_text=True)
+            self.assertNotIn(changed, res.text)
+            self.assert_name(listname, name, charset)
             # Change it, the form sent in the charset of the page.
             new = name + u'-' + name[:1]
             res = self.submit(res, 'change-of-address', {'fullname': new},
@@ -1307,11 +1304,6 @@ class AddressFormTest(OptionsBase):
             self.assertEqual(self.main_form(res)['fields']['fullname'], new)
             self.assert_name(listname, new, charset, as_text=True)
         self.assert_page_golden('options_changed_name_ja', res)
-        warnings = [l for l in self.error_lines() if 'UnicodeWarning' in l]
-        # One per list, from the first submission: once the name is stored
-        # as text it compares equal.
-        self.assertEqual(len(warnings), 2)
-        self.assertEqual(len(self.error_lines()), 4)
 
     def assert_name(self, listname, name, charset, as_text=False):
         """The stored name: bytes in the list's charset as add_members
@@ -1325,9 +1317,6 @@ class AddressFormTest(OptionsBase):
                              'ascii'))
 
     def test_nonascii_realname_unchanged_form_changes_nothing(self):
-        # See KNOWN-BUGS, entry 'Non-ASCII member name is always
-        # "changed" by the options form'.
-        self.allow_errors = True
         name = u'J\xfcrgen M\xfcller'
         self.create_list('listde', language='de', private_roster=0)
         self.subscribe('listde', MEMBER, realnames={MEMBER: name},
