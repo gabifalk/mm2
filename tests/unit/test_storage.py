@@ -4564,6 +4564,22 @@ class RequestsLoadTest(StorageTestCase):
         db = Storage.loads_requests(Storage.dumps_pickle(raw, 1), 'en')
         self.assertEqual(db[1][1][3], 'Gr\xfc\xdfe')
 
+    def test_subject_of_an_english_list_keeps_its_bytes(self):
+        # The subject is the raw header, which Python 2 wrote into the
+        # pages as it was: on an English (US-ASCII) list its 8-bit bytes
+        # are surrogate escapes, not ISO-8859-1 text; on other lists it
+        # is text in the list's charset.
+        raw = {1: (1, (1.5, b'a@example.com', b'Caf\xe9', b'Caf\xe9',
+                       b'heldmsg-en-1.txt', {}))}
+        data = Storage.dumps_pickle(raw, 1)
+        db = Storage.loads_requests(data, 'en')
+        self.assertEqual(db[1][1][2], 'Caf\udce9')
+        self.assertEqual(db[1][1][3], 'Caf\xe9')
+        self.assertEqual(Storage.loads_pickle(
+            Storage.dumps_requests(db, 'en'))[1][1][2], b'Caf\xe9')
+        self.assertEqual(Storage.loads_requests(data, 'de')[1][1][2],
+                         'Caf\xe9')
+
     def test_header_in_metadata_is_its_text(self):
         # A Header that a handler of Python 2 left in the metadata reads
         # as the text Python 2 writes for it in a header.

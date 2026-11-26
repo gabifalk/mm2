@@ -23,6 +23,7 @@ import re
 from Mailman import mm_cfg
 from Mailman import Utils
 from Mailman import Errors
+from Mailman import Storage
 from Mailman.i18n import _
 from Mailman.htmlformat import Document
 from Mailman.Gui.GUIBase import GUIBase
@@ -528,7 +529,8 @@ class General(GUIBase):
 
     def _setValue(self, mlist, property, val, doc):
         if property == 'real_name' and \
-               val.lower() != mlist.internal_name().lower():
+               Utils.lower_ascii(val) != \
+               Utils.lower_ascii(mlist.internal_name()):
             # These values can't differ by other than case
             doc.addError(_("""<b>real_name</b> attribute not
             changed!  It must differ from the list's name by case
@@ -552,9 +554,11 @@ class General(GUIBase):
                     newopts &= ~bitfield
             mlist.new_member_options = newopts
         elif property == 'subject_prefix':
-            # Convert any html entities to Unicode
-            mlist.subject_prefix = Utils.canonstr(
-                val, mlist.preferred_language)
+            # Convert any html entities to Unicode.  2.1.39 stores the
+            # result as unicode even when it is the default prefix, which
+            # the list would otherwise write as a byte string.
+            mlist.subject_prefix = Storage.Unicode(Utils.canonstr(
+                val, mlist.preferred_language))
         elif property == 'info':
             if val != mlist.info:
                 if Utils.suspiciousHTML(val):

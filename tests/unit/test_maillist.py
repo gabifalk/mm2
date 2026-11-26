@@ -282,6 +282,31 @@ class StoredFormsTest(MailListTestCase):
                          b'pw-e')
 
 
+class WebSubjectPrefixTest(MailListTestCase):
+    def test_prefix_set_on_the_general_page_is_stored_as_unicode(self):
+        # As 2.1.39 stored it (Utils.canonstr()), even when it is the
+        # default prefix, which a new list stores as a byte string.
+        from Mailman import Storage
+        from Mailman.Gui.General import General
+        self.assertEqual(self.mlist.subject_prefix, '[U] ')
+        General()._setValue(self.mlist, 'subject_prefix', '[U] ', None)
+        self.mlist.Save()
+        self.mlist.Unlock()
+        path = os.path.join(self.mlist.fullpath(), 'config.pck')
+        with open(path, 'rb') as fp:
+            state = Storage.load_pickle(fp)
+        self.assertIs(type(state[b'subject_prefix']), text_type)
+        self.assertEqual(state[b'subject_prefix'], u'[U] ')
+        # It stays so when the list is loaded and saved again.
+        mlist = self.MailList.MailList('u')
+        self._lists.append(mlist)
+        self.assertEqual(mlist.subject_prefix, u'[U] ')
+        mlist.Save()
+        with open(path, 'rb') as fp:
+            state = Storage.load_pickle(fp)
+        self.assertIs(type(state[b'subject_prefix']), text_type)
+
+
 class SaveTest(MailListTestCase):
     def test_failed_write_keeps_the_old_state(self):
         from Mailman import Storage

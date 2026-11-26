@@ -2216,6 +2216,7 @@ class _Context:
     def __init__(self, language, attributes):
         from Mailman import mm_cfg
         self.charset = config_charset(language)
+        self.subject_charset = None     # see _SubjectRule
         try:
             self.default_prefix = mm_cfg.DEFAULT_SUBJECT_PREFIX % attributes
         except (KeyError, TypeError, ValueError):
@@ -3212,7 +3213,29 @@ _PASSWORD = _Field(_ASCII, 'password')
 _LANGUAGE = _Field(_ASCII, 'language')
 
 
-_HELD_RULES = (_TIME, _Field(_BYTES, 'sender'), _Field(_TEXT, 'subject'),
+class _SubjectRule(_StrRule):
+    # In the language's own charset (US-ASCII for English, not
+    # ISO-8859-1), so raw header bytes stay surrogate escapes, which
+    # the pages write out as Python 2 did.
+    def decode(self, raw, ctx):
+        if type(raw) is str:
+            return raw
+        return raw.decode(ctx.subject_charset or ctx.charset,
+                          'surrogateescape')
+
+    def encode(self, s, ctx):
+        if ctx.subject_charset:
+            try:
+                return s.encode(ctx.subject_charset, 'surrogateescape')
+            except UnicodeEncodeError:
+                pass
+        return _encode_text(s, ctx.charset)
+
+
+# The sender is _BYTES, not text: admindb adds it to the ban and
+# *_these_nonmembers lists (ASCII rule), so raw 8-bit bytes must stay.
+_HELD_RULES = (_TIME, _Field(_BYTES, 'sender'),
+               _Field(_SubjectRule('SUBJECT'), 'subject'),
                _Field(_TEXT, 'reason'), _Field(_ASCII, 'filename'),
                _MSGDATA)
 _SUBSCRIPTION_RULES = {
@@ -3306,6 +3329,8 @@ def _requests_context(language, data_version):
     # 2.1.39's update recodes the configuration of a Russian or Romanian
     # list but not its requests, so use the charset of data_version.
     ctx = _Context(language, {})
+    if _is_us_ascii(language):
+        ctx.subject_charset = 'us-ascii'
     if (type(data_version) is int and data_version < _RECODED_BEFORE
             and language in _OLD_CHARSETS):
         from Mailman import Utils
