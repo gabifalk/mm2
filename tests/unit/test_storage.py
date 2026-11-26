@@ -21,6 +21,7 @@ import io
 import json
 import os
 import pickletools
+import re
 import shutil
 import struct
 import subprocess
@@ -1523,3 +1524,622 @@ class Python2Test(StorageTestCase):
             data = fp.read()
         self.assertIn(b't\x04\x00\x00\x00lang', data)
         self.assertIn(b'R\x00\x00\x00\x00', data)
+
+
+# Messages
+#
+# tests/fixtures/py2msg holds, for every message pickled in the fixtures
+# and for messages built with 2.1.39's code that they lack, the text
+# Python 2 wrote for it (see its MANIFEST.txt).
+
+PY2MSG = os.path.join(env.SRC, 'tests', 'fixtures', 'py2msg')
+# A boundary that Python 2 made up when it flattened the message.
+RANDOM_BOUNDARY = re.compile(rb'={15}\d{19}==(?:\.\d+)?')
+
+
+def py2msg_manifest():
+    """[(name, [source...])] of py2msg/MANIFEST.txt."""
+    entries = []
+    with open(os.path.join(PY2MSG, 'MANIFEST.txt')) as fp:
+        for line in fp:
+            mo = re.match(r'(\S+)\.txt: (.*?) -- ', line)
+            if mo and not mo.group(1).endswith('.reparsed'):
+                entries.append((mo.group(1), mo.group(2).split()))
+    return entries
+
+
+def py2msg(name):
+    with open(os.path.join(PY2MSG, name), 'rb') as fp:
+        return fp.read()
+
+
+def raw_message(source):
+    """The raw form of the message a source of the manifest names."""
+    if source.startswith('gen-'):
+        return Storage.loads_pickle(py2msg(source))
+    label, _, key = source.partition('#')
+    raw = Storage.load_pickle(io.BytesIO(fixture(label)))
+    if key:
+        raw = raw[key.encode('ascii')][2]
+    return raw
+
+
+def fixture_messages():
+    """The labels (pending records: label#key) of all messages pickled
+    in the fixtures: queue entries, held messages, pending records."""
+    found = set()
+    for label, kind, data in fixture_files():
+        parts = label.split('/')
+        if kind != 'pickle':
+            continue
+        if 'qfiles' in label or parts[-1].startswith('heldmsg-'):
+            found.add(label)
+        elif parts[-1] == 'pending.pck':
+            for key, rec in Storage.loads_pickle(data).items():
+                if type(rec) is tuple and rec[:1] == (b'P',):
+                    found.add('%s#%s' % (label, key.decode('ascii')))
+    return found
+
+
+def message_instance(**state):
+    """A message Instance of email 4 with one header and a body."""
+    base = {'_headers': [(b'Subject', b'test')], '_unixfrom': None,
+            '_payload': b'body\n', '_charset': None,
+            '_default_type': b'text/plain', 'preamble': None,
+            'epilogue': None, 'defects': []}
+    base.update(state)
+    return Storage.Instance('email.message', 'Message', base)
+
+
+def charset_instance(name=b'iso-8859-1', **state):
+    base = {'input_charset': name, 'header_encoding': 1,
+            'body_encoding': 1, 'output_charset': name,
+            'input_codec': name, 'output_codec': name}
+    base.update(state)
+    return Storage.Instance('email.charset', 'Charset', base)
+
+
+def header_instance(chunks, **state):
+    base = {'_chunks': chunks, '_charset': charset_instance(),
+            '_continuation_ws': b' ', '_firstlinelen': 67,
+            '_maxlinelen': 75}
+    base.update(state)
+    return Storage.Instance('email.header', 'Header', base)
+
+
+class MessageFromRawTest(StorageTestCase):
+    """Pickled messages become the messages Python 2 wrote."""
+
+    def converted(self, source):
+        return Storage.message_from_raw(raw_message(source))
+
+    def test_messages_are_the_text_python2_wrote(self):
+        normalised = set()
+        reparsed = set()
+        sources = set()
+        for name, srcs in py2msg_manifest():
+            want = py2msg(name + '.txt')
+            if os.path.exists(os.path.join(PY2MSG, name + '.reparsed.txt')):
+                # Python 2 folds the top headers of the message it parses
+                # from that text again, at 78 columns and continued with
+                # a space, as the parsed message here does.
+                want = py2msg(name + '.reparsed.txt')
+                reparsed.add(name)
+            for source in srcs:
+                with self.subTest(source):
+                    sources.add(source)
+                    got = self.converted(source).as_stored_bytes()
+                    if got != want:
+                        self.assertEqual(RANDOM_BOUNDARY.sub(b'B', got),
+                                         RANDOM_BOUNDARY.sub(b'B', want))
+                        normalised.add(name)
+                    sources.add(source)
+        self.assertEqual(normalised, {'gen-digest', 'gen-hold-notice'})
+        self.assertEqual(reparsed, {'gen-cooked-koi8', 'gen-header-lengths'})
+        # Every pickled message of the fixtures, and those built here.
+        self.assertTrue(fixture_messages() <= sources,
+                        fixture_messages() - sources)
+        self.assertGreaterEqual(len(fixture_messages()), 49)
+        self.assertGreaterEqual(len(sources), 49 + 2 * 26)
+
+    def test_text_rebuilt_as_python2_wrote_it(self):
+        # The text that is parsed, before its top headers are folded
+        # again (a private helper of the module).
+        for name, srcs in py2msg_manifest():
+            want = RANDOM_BOUNDARY.sub(b'B', py2msg(name + '.txt'))
+            for source in srcs:
+                raw = raw_message(source)
+                if type(raw) is bytes:
+                    continue
+                with self.subTest(source):
+                    text = Storage._flatten(
+                        Storage._Py2Message(raw, Storage._MessageContext()))
+                    self.assertEqual(RANDOM_BOUNDARY.sub(b'B', text), want)
+
+    def test_email_generations_covered(self):
+        versions = set()
+        classes = set()
+        for name, srcs in py2msg_manifest():
+            for source in srcs:
+                raw = raw_message(source)
+                if isinstance(raw, Storage.Instance):
+                    versions.add(raw.state.get('__version__'))
+                    instances_in(raw, classes)
+        self.assertTrue({(2, 5, 4), (2, 5, 5), (2, 5, 8), (4, 0, 3)}
+                        <= versions, versions)
+        self.assertTrue({
+            ('Mailman.Message', 'Message'),
+            ('Mailman.Message', 'UserNotification'),
+            ('Mailman.Message', 'OwnerNotification'),
+            ('email.Header', 'Header'), ('email.Charset', 'Charset'),
+            ('email.header', 'Header'), ('email.charset', 'Charset'),
+            ('email.mime.text', 'MIMEText'),
+            ('email.mime.message', 'MIMEMessage'),
+            ('email.mime.base', 'MIMEBase'),
+            ('email.errors', 'MisplacedEnvelopeHeaderDefect'),
+            ('email.errors', 'StartBoundaryNotFoundDefect'),
+        } <= classes, classes)
+
+    def test_header_chunks_joined_as_python2_joined_them(self):
+        # Python 3's Header would put two spaces after the prefix.
+        msg = self.converted('oldfmt/qfiles-2.1/out/1075000000.25+'
+                             'd94c8027d9c2606f2383b6e15b5abf37aaca0b8d.pck')
+        self.assertEqual(msg['subject'],
+                         '[Oldlist] Queued by Mailman 2.1.4')
+        msg = self.converted('gen-multicharset.p1.pck')
+        self.assertEqual(
+            msg['subject'],
+            '=?iso-8859-1?q?=5BRich=5D_?= =?iso-8859-1?q?Gr=FC=DFe?=  und \n'
+            ' =?utf-8?b?0J/RgNC40LLQtdGC?=')
+        # raw 8-bit bytes of a parsed header stay as they were
+        self.assertEqual(msg['from'].encode('ascii', 'surrogateescape'),
+                         b'J\xf6rg <j@example.org>')
+
+    def test_values_written_as_python2_wrote_them(self):
+        # lone surrogates: a unicode value, encoded in a utf-8 chunk
+        msg = self.converted('gen-surrogates.p0.pck')
+        self.assertEqual(msg['x-sur'], '=?utf-8?b?Ye2ygGI=?=')
+        self.assertEqual(msg['x-chunk'], '=?utf-8?b?Ye2ygGIgw6Q=?=')
+        # None, at the top and in a part; a chunk in the charset 8bit
+        msg = self.converted('gen-odd-values.p1.pck')
+        self.assertEqual(msg['x-none'], '')
+        self.assertEqual(msg.get_payload(0)['x-none'], 'None')
+        self.assertEqual(msg.get_payload(0)['x-int'], '5')
+        self.assertEqual(msg['x-eightbit'].encode('ascii', 'surrogateescape'),
+                         b'raw \xe4\xf6 bytes')
+        self.assertFalse(hasattr(msg, 'x_site_handler'))
+
+    def test_codec_names_of_old_packages(self):
+        # JapaneseCodecs' names are Python 3's codecs: the subject is
+        # converted to iso-2022-jp as the Mailman that pickled it did
+        # (Python 2.7 left the euc-jp bytes alone, labelled iso-2022-jp).
+        msg = self.converted('gen-ja-oldcodec.p1.pck')
+        self.assertEqual(msg['subject'],
+                         '=?iso-2022-jp?b?GyRCRnxLXDhsJE4kKkNOJGkkOxsoQg==?=')
+        msg = self.converted('gen-ja-oldcodec-body-only.p0.pck')
+        self.assertEqual(msg.get_payload(), '\x1b$BF|K\\8l\x1b(B\n')
+        msg = self.converted('gen-ko-oldcodec.p0.pck')
+        self.assertEqual(msg['subject'], '=?euc-kr?b?x9Gxub7uIMGmuPE=?=')
+
+    def test_unknown_attributes_dropped_and_logged(self):
+        from Mailman.Logging import Syslog
+        logged = []
+        saved = Syslog.syslog
+        Syslog.syslog = lambda kind, fmt, *args: logged.append(
+            (kind, fmt % args))
+        try:
+            msg = Storage.message_from_raw(message_instance(
+                zz_handler=1, aa_note=b'x', _payload=b'body\n'))
+            Storage.message_from_raw(message_instance())
+        finally:
+            Syslog.syslog = saved
+        self.assertEqual(msg.as_stored_bytes(), b'Subject: test\n\nbody\n')
+        self.assertFalse(hasattr(msg, 'zz_handler'))
+        self.assertEqual(logged, [(
+            'error', 'stored message (email.message.Message): attributes '
+            'dropped: aa_note, zz_handler')])
+
+    def test_envelope_kept_and_body_not_mangled(self):
+        msg = self.converted('gen-unixfrom.p0.pck')
+        self.assertEqual(msg.get_unixfrom(),
+                         'From sender@example.org  Wed Nov 25 12:00:00 2026')
+        self.assertEqual(msg.get_payload(),
+                         'From the start\n>From quoted\nFrom again\n')
+        self.assertIsNone(self.converted('gen-un-de.p0.pck').get_unixfrom())
+
+    def test_notifications_keep_class_and_attributes(self):
+        from Mailman import Message
+        msg = self.converted('gen-un-ru.p1.pck')
+        self.assertIs(type(msg), Message.UserNotification)
+        self.assertEqual(msg.recips, ['a@example.com', 'b@example.com'])
+        msg = self.converted('gen-owner-de.p0.pck')
+        self.assertIs(type(msg), Message.OwnerNotification)
+        self.assertEqual(msg.recips, ['owner@example.com',
+                                      'mod@example.com'])
+        self.assertEqual(msg._sender, 'mailman-bounces@example.com')
+        msg = self.converted('oldfmt/qfiles-2.1/virgin/1075000100.25+'
+                             '362865f04b8b6f833a3e0252d32548571a87bb25.pck')
+        self.assertIs(type(msg), Message.UserNotification)
+        self.assertEqual(msg.recips, ['bob@example.com'])
+        msg = self.converted('gen-digest.p1.pck')
+        self.assertIs(type(msg), Message.Message)
+        self.assertFalse(hasattr(msg, 'postamble'))
+        self.assertFalse(hasattr(msg, 'recips'))
+
+    def test_defects_found_again_by_the_parser(self):
+        raw = raw_message('gen-defect-nostart.p1.pck')
+        self.assertEqual(len(raw.state['defects']), 3)
+        msg = Storage.message_from_raw(raw)
+        self.assertTrue(msg.defects)
+        for defect in msg.defects:
+            self.assertIsInstance(defect, Exception)
+
+    def test_text_form(self):
+        from Mailman import Message
+        for text in (b'Subject: x\n\nFrom here\n',
+                     b'From a@example.org  Wed Nov 25 12:00:00 2026\n'
+                     b'Subject: x\n\nFrom here\n'):
+            msg = Storage.message_from_raw(text)
+            self.assertIsInstance(msg, Message.Message)
+            self.assertEqual(msg.as_stored_bytes(), text)
+            self.assertEqual(Storage.message_to_raw(msg), text)
+
+    def test_message_to_raw(self):
+        from Mailman import Message
+        msg = Message.Message()
+        msg['Subject'] = 'x'
+        msg.set_payload('From me\n')
+        self.assertEqual(Storage.message_to_raw(msg),
+                         b'Subject: x\n\nFrom me\n')
+        msg.set_unixfrom('From a@example.org  Wed Nov 25 12:00:00 2026')
+        self.assertEqual(Storage.message_to_raw(msg),
+                         b'From a@example.org  Wed Nov 25 12:00:00 2026\n'
+                         b'Subject: x\n\nFrom me\n')
+        for name, srcs in py2msg_manifest():
+            msg = self.converted(srcs[0])
+            data = Storage.message_to_raw(msg)
+            self.assertIs(type(data), bytes)
+            again = Storage.message_from_raw(data)
+            self.assertEqual(again.get_unixfrom(), msg.get_unixfrom())
+            self.assertEqual(again.as_stored_bytes(), data)
+
+    def test_hand_made_message(self):
+        subject = header_instance([(b'Gr\xfc\xdfe', charset_instance())])
+        raw = message_instance(_headers=[(b'Subject', subject),
+                                         ('X-Uni', 'Gr\xfc\xdfe')],
+                               _unixfrom=b'From a@example.org  Wed Nov 25'
+                               b' 12:00:00 2026')
+        self.assertEqual(Storage.message_from_raw(raw).as_stored_bytes(),
+                         b'From a@example.org  Wed Nov 25 12:00:00 2026\n'
+                         b'Subject: =?iso-8859-1?q?Gr=FC=DFe?=\n'
+                         b'X-Uni: =?utf-8?b?R3LDvMOfZQ==?=\n\nbody\n')
+
+
+class MessageFromRawCorruptTest(StorageTestCase):
+    """What is not a message Python 2 could have stored and flattened
+    raises CorruptDataError, and nothing else."""
+
+    def assertCorrupt(self, raw):
+        self.assertRaises(Storage.CorruptDataError,
+                          Storage.message_from_raw, raw)
+
+    def test_valid_base(self):
+        Storage.message_from_raw(message_instance())
+
+    def test_not_messages(self):
+        Instance = Storage.Instance
+        for raw in (None, 1, 'Subject: x\n\n', [], {}, b''.join,
+                    Instance('Mailman.Bouncer', '_BounceInfo', {}),
+                    Instance('Mailman.Archiver.HyperArch', 'Article', {}),
+                    header_instance([]), charset_instance(),
+                    Instance('email.errors', 'MessageDefect', {}),
+                    Instance('email.message', 'NoSuchClass', {}),
+                    Instance('email.message', 'Message', [1]),
+                    Instance('email.message', 'Message', None)):
+            with self.subTest(raw):
+                self.assertCorrupt(raw)
+
+    def test_bad_states(self):
+        Instance = Storage.Instance
+        bad = Instance('Mailman.Bouncer', '_BounceInfo', {})
+        defect = Instance('email.errors', 'MessageDefect', {'line': None})
+        cases = {
+            'no headers': {'_headers': None},
+            'headers not a list': {'_headers': ((b'Subject', b'x'),)},
+            'header not a pair': {'_headers': [(b'Subject',)]},
+            'header list': {'_headers': [[b'Subject', b'x']]},
+            'header name': {'_headers': [(1, b'x')]},
+            'header name unicode': {'_headers': [('Sübject', b'x')]},
+            'header value int': {'_headers': [(b'X', 1)]},
+            'header value charset': {'_headers': [(b'X',
+                                                   charset_instance())]},
+            'header value defect': {'_headers': [(b'X', defect)]},
+            'header value instance': {'_headers': [(b'X', bad)]},
+            'unixfrom': {'_unixfrom': 1},
+            'payload int': {'_payload': 1},
+            'payload dict': {'_payload': {}},
+            'part bytes': {'_payload': [b'x']},
+            'part other class': {'_payload': [bad]},
+            'part defect': {'_payload': [defect]},
+            'payload unicode': {'_payload': 'Gr\xfc\xdfe'},
+            'default type': {'_default_type': None},
+            'preamble': {'preamble': 1},
+            'charset': {'_charset': b'iso-8859-1'},
+            'defects': {'defects': None},
+            'defect bytes': {'defects': [b'x']},
+            'defect other class': {'defects': [bad]},
+            'defect state': {'defects': [Instance(
+                'email.errors', 'MessageDefect', {'x': 1})]},
+            'recips': {'recips': b'a@example.com'},
+            'recip': {'recips': [1]},
+            'sender': {'_sender': None},
+            'reserved attribute': {'policy': None},
+            'special attribute': {'__dict__': {}},
+            'embedded header': {'_headers': [(b'X', b'a\nBcc: b')]},
+            'content type a header': {'_headers': [
+                (b'Content-Type', header_instance([
+                    (b'text/plain', charset_instance())]))]},
+            'empty message/rfc822': {
+                '_headers': [(b'Content-Type', b'message/rfc822')],
+                '_payload': []},
+            'message/rfc822 none': {
+                '_headers': [(b'Content-Type', b'message/rfc822')],
+                '_payload': None},
+            'delivery-status': {
+                '_headers': [(b'Content-Type', b'message/delivery-status')],
+                '_payload': b'x'},
+            'text list': {'_payload': [message_instance()]},
+            'new boundary parameters': {
+                '_headers': [(b'Content-Type', b"multipart/mixed; "
+                              b"a*=utf-8''%FF")],
+                '_payload': [message_instance()]},
+        }
+        for what, state in cases.items():
+            with self.subTest(what):
+                self.assertCorrupt(message_instance(**state))
+        missing = message_instance()
+        del missing.state['_payload']
+        self.assertCorrupt(missing)
+
+    def test_bad_headers(self):
+        cs = charset_instance()
+        cases = {
+            'old charset string': [(b'x', b'iso-8859-1')],
+            'unknown codec': [(b'x', charset_instance(b'x-no-such-codec'))],
+            'not a text codec': [(b'x', charset_instance(b'base64'))],
+            'header encoding': [(b'x', charset_instance(
+                header_encoding=7))],
+            'charset state': [(b'x', Storage.Instance(
+                'email.charset', 'Charset', {}))],
+            'charset name': [(b'x', charset_instance(b'\xff'))],
+            'codec name': [(b'x', charset_instance(b'utf-\x008'))],
+            'chunk int': [(1, cs)],
+            'chunk not a pair': [(b'x',)],
+            'chunk unicode not encodable': [('€', charset_instance(
+                b'us-ascii', header_encoding=None, input_codec=None,
+                output_codec=None))],
+        }
+        for what, chunks in cases.items():
+            with self.subTest(what):
+                self.assertCorrupt(message_instance(
+                    _headers=[(b'Subject', header_instance(chunks))]))
+        for what, state in {'maxlinelen': {'_maxlinelen': '75'},
+                            'chunks': {'_chunks': None},
+                            'cws': {'_continuation_ws': None},
+                            'unknown': {'_header_name': b'Subject'},
+                            'too short': {'_maxlinelen': 5,
+                                          '_firstlinelen': 5}}.items():
+            with self.subTest(what):
+                header = header_instance([(b'x' * 100, cs)], **state)
+                self.assertCorrupt(message_instance(
+                    _headers=[(b'Subject', header)]))
+
+    def test_header_chunk_lines(self):
+        import time
+        cs = charset_instance()
+        ascii = charset_instance(b'us-ascii', header_encoding=None,
+                                 output_charset=None, input_codec=None,
+                                 output_codec=None)
+        # More lines than Python 2 could recurse for, found before or
+        # while splitting, quickly.
+        for size in (19500, 200000):
+            started = time.time()
+            self.assertCorrupt(message_instance(_headers=[(
+                b'Subject', header_instance([(b'\xe4' * size, cs)]))]))
+            self.assertLess(time.time() - started, 10)
+        # fewer lines are written
+        Storage.message_from_raw(message_instance(_headers=[(
+            b'Subject', header_instance([(b'\xe4' * 17000, cs)]))]))
+        # an empty first chunk that splits into nothing (Python 2:
+        # IndexError)
+        self.assertCorrupt(message_instance(_headers=[(
+            b'Subject', header_instance([(b'', ascii)], _firstlinelen=-5,
+                                        _maxlinelen=-5))]))
+
+    def test_header_value_types(self):
+        # print wrote str() of a value in a part; Header() failed on an
+        # int at the top
+        multipart = [(b'Content-Type', b'multipart/mixed; boundary="b"')]
+        for value, text in ((None, b'None'), (7, b'7'), (True, b'True')):
+            part = message_instance(_headers=[(b'X', value)])
+            msg = Storage.message_from_raw(message_instance(
+                _headers=multipart, _payload=[part]))
+            self.assertIn(b'\nX: %s\n' % text, msg.as_stored_bytes())
+        self.assertCorrupt(message_instance(_headers=[(b'X', 7)]))
+        self.assertCorrupt(message_instance(_headers=[(b'X', 1.5)]))
+
+    def test_parts_shared_or_too_deep(self):
+        part = message_instance()
+        multipart = [(b'Content-Type', b'multipart/mixed; boundary="b"')]
+        self.assertCorrupt(message_instance(_headers=multipart,
+                                            _payload=[part, part]))
+        parts = [message_instance()]
+        self.assertCorrupt(message_instance(_headers=multipart, _payload=[
+            message_instance(_headers=multipart, _payload=parts),
+            message_instance(_headers=multipart, _payload=parts)]))
+        raw = message_instance()
+        for i in range(200):
+            raw = message_instance(_headers=multipart, _payload=[raw])
+        msg = Storage.message_from_raw(raw)
+        self.assertEqual(msg.as_stored_bytes().count(b'\n--b--\n'), 200)
+        self.assertCorrupt(message_instance(_headers=multipart,
+                                            _payload=[raw]))
+
+        # From a deep stack the message reads, or fails as corrupt.
+        def deep(n):
+            if n:
+                return deep(n - 1)
+            try:
+                Storage.message_from_raw(raw)
+                return 'read'
+            except Storage.CorruptDataError:
+                return 'corrupt'
+        self.assertEqual(deep(200), 'read')
+        self.assertEqual(deep(sys.getrecursionlimit() - 100), 'corrupt')
+
+    def test_only_corrupt_data_error(self):
+        # Every value of a message state replaced by values of the wrong
+        # kind: the message reads or raises CorruptDataError.
+        Instance = Storage.Instance
+        odd = [None, 0, -1, True, 2 ** 70, 1.5, b'', b'\xff\n:', '',
+               '€', '\udc80', 'a\ud800b', b'\xed\xb2\x80',
+               b'japanese.euc-jp', b'korean.euc-kr', b'8bit', b'\xff',
+               [], {}, (), [None], (b'a',),
+               Instance('email.header', 'Header', {}),
+               Instance('email.charset', 'Charset', {}),
+               Instance('email.message', 'Message', {}),
+               Instance('email.errors', 'MessageDefect', {}),
+               Instance('Mailman.UserDesc', 'UserDesc', {})]
+
+        def paths(value, path=()):
+            yield path
+            if isinstance(value, Instance):
+                value = value.state
+            if isinstance(value, dict):
+                for k in value:
+                    yield from paths(value[k], path + (k,))
+            elif isinstance(value, (list, tuple)):
+                for i, v in enumerate(value):
+                    yield from paths(v, path + (i,))
+
+        def replaced(value, path, new):
+            if not path:
+                return new
+            if isinstance(value, Instance):
+                return Instance(value.module, value.name,
+                                replaced(value.state, path, new))
+            if isinstance(value, dict):
+                value = dict(value)
+            else:
+                kind, value = type(value), list(value)
+            value[path[0]] = replaced(value[path[0]], path[1:], new)
+            return value if isinstance(value, dict) else kind(value)
+
+        tried = 0
+        for source in ('gen-multicharset.p1.pck', 'gen-hold-notice.p1.pck',
+                       'gen-dsn.p1.pck'):
+            raw = raw_message(source)
+            for path in paths(raw):
+                for new in odd:
+                    try:
+                        Storage.message_from_raw(replaced(raw, path, new))
+                    except Storage.CorruptDataError:
+                        pass
+                    tried += 1
+        self.assertGreater(tried, 3000)
+
+
+# Runs under Python 2.7 with its email package: parses each file that
+# Python 3 stored and writes what Python 2's Mailman would see of it.
+PY2_TEXTFORM_HELPER = r'''
+import email, email.Generator, json, os, sys
+from cStringIO import StringIO
+
+class Generator(email.Generator.Generator):
+    # Mailman.Message.Generator of 2.1.39
+    def __init__(self, outfp, mangle_from_=True,
+                 maxheaderlen=78, children_maxheaderlen=0):
+        email.Generator.Generator.__init__(self, outfp,
+                mangle_from_=mangle_from_, maxheaderlen=maxheaderlen)
+        self.__children_maxheaderlen = children_maxheaderlen
+    def clone(self, fp):
+        return self.__class__(fp, self._mangle_from_,
+                self.__children_maxheaderlen, self.__children_maxheaderlen)
+
+def latin1(s):
+    if s is None:
+        return None
+    return s.decode('latin-1')
+
+result = {}
+for name in sorted(os.listdir(sys.argv[1])):
+    text = open(os.path.join(sys.argv[1], name), 'rb').read()
+    msg = email.message_from_string(text)
+    fp = StringIO()
+    Generator(fp, mangle_from_=False).flatten(
+        msg, unixfrom=msg.get_unixfrom() is not None)
+    payload = msg.get_payload()
+    result[name] = {
+        'unixfrom': latin1(msg.get_unixfrom()),
+        'headers': [[latin1(k), latin1(v)] for k, v in msg.items()],
+        'payload': isinstance(payload, str) and latin1(payload) or None,
+        'flattened': latin1(fp.getvalue()),
+    }
+json.dump(result, sys.stdout)
+'''
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class TextFormPython2Test(StorageTestCase):
+    """Python 2 parses what message_to_raw() gives into a message with the
+    same envelope header, headers and payload, which it writes out as
+    the same text."""
+
+    def test_python2_reads_the_text_form(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            msgdir = os.path.join(tmp, 'msg')
+            os.mkdir(msgdir)
+            messages = {}
+            for name, srcs in py2msg_manifest():
+                msg = Storage.message_from_raw(raw_message(srcs[0]))
+                messages[name] = msg
+                with open(os.path.join(msgdir, name), 'wb') as fp:
+                    fp.write(Storage.message_to_raw(msg))
+            helper = os.path.join(tmp, 'helper.py')
+            with open(helper, 'w') as fp:
+                fp.write(PY2_TEXTFORM_HELPER)
+            environ = dict(os.environ)
+            environ.pop('PYTHONPATH', None)
+            proc = subprocess.run([PYTHON2, '-E', '-s', helper, msgdir],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=environ,
+                                  cwd=tmp, timeout=600)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+            result = json.loads(proc.stdout.decode())
+        finally:
+            shutil.rmtree(tmp)
+
+        def latin1(s):
+            if s is None:
+                return None
+            return s.encode('ascii', 'surrogateescape').decode('latin-1')
+
+        self.assertEqual(sorted(result), sorted(messages))
+        unixfroms = 0
+        for name, msg in sorted(messages.items()):
+            with self.subTest(name):
+                got = result[name]
+                stored = Storage.message_to_raw(msg)
+                self.assertEqual(got['flattened'], stored.decode('latin-1'))
+                # what is stored is what both read
+                msg = Storage.message_from_raw(stored)
+                self.assertEqual(got['unixfrom'], latin1(msg.get_unixfrom()))
+                unixfroms += got['unixfrom'] is not None
+                self.assertEqual(got['headers'],
+                                 [[latin1(k), latin1(v)]
+                                  for k, v in msg.raw_items()])
+                if not msg.is_multipart():
+                    self.assertEqual(got['payload'],
+                                     latin1(msg.get_payload()))
+        self.assertGreaterEqual(unixfroms, 1)
