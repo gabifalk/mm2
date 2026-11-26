@@ -17,15 +17,24 @@
 
 """Track pending actions which require confirmation."""
 
+from __future__ import annotations
+
 import os
 import time
 import errno
 import random
+from typing import TYPE_CHECKING, Any
 
 from Mailman import mm_cfg
 from Mailman import Storage
 from Mailman import UserDesc
 from Mailman.Utils import sha_new
+
+if TYPE_CHECKING:
+    # The mixin reaches MailList attributes; see MailList.py.
+    _MailListMixin = Any
+else:
+    _MailListMixin = object
 
 # Types of pending records
 SUBSCRIPTION = 'S'
@@ -41,15 +50,15 @@ _ALLKEYS = (SUBSCRIPTION, UNSUBSCRIPTION,
             )
 
 
-_missing = []
+_missing: list[Any] = []
 
 
 
-class Pending:
-    def InitTempVars(self):
+class Pending(_MailListMixin):
+    def InitTempVars(self) -> None:
         self.__pendfile = os.path.join(self.fullpath(), 'pending.pck')
 
-    def pend_new(self, op, *content, **kws):
+    def pend_new(self, op: str, *content: Any, **kws: Any) -> str:
         """Create a new entry in the pending database, returning cookie for it.
         """
         assert op in _ALLKEYS, 'op: %s' % op
@@ -80,7 +89,7 @@ class Pending:
         self.__save(db, forms)
         return cookie
 
-    def __load(self):
+    def __load(self) -> tuple[dict[str, Any], Storage.PendingForms | None]:
         # The database and the form its records were read in (see
         # Storage.load_pending()).  A file that cannot be read raises
         # Storage.CorruptDataError.
@@ -95,7 +104,8 @@ class Pending:
         finally:
             fp.close()
 
-    def __save(self, db, forms):
+    def __save(self, db: dict[str, Any],
+               forms: Storage.PendingForms | None) -> None:
         evictions = db['evictions']
         now = time.time()
         for cookie, data in list(db.items()):
@@ -128,7 +138,8 @@ class Pending:
         finally:
             os.umask(omask)
 
-    def pend_confirm(self, cookie, expunge=True):
+    def pend_confirm(self, cookie: str,
+                     expunge: bool = True) -> tuple[Any, ...] | None:
         """Return data for cookie, or None if not found.
 
         If optional expunge is True (the default), the record is also removed
@@ -150,7 +161,8 @@ class Pending:
         self.__save(db, forms)
         return content
 
-    def pend_repend(self, cookie, data, lifetime=mm_cfg.PENDING_REQUEST_LIFE):
+    def pend_repend(self, cookie: str, data: tuple[Any, ...],
+                    lifetime: int = mm_cfg.PENDING_REQUEST_LIFE) -> None:
         assert self.Locked()
         db, forms = self.__load()
         db[cookie] = data
@@ -159,8 +171,8 @@ class Pending:
 
 
 
-def _update(olddb):
-    db = {}
+def _update(olddb: dict[Any, Any]) -> dict[str, Any]:
+    db: dict[str, Any] = {}
     # We don't need this entry anymore
     if 'lastculltime' in olddb:
         del olddb['lastculltime']

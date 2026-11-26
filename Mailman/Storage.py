@@ -42,6 +42,8 @@ unpickler allocate huge amounts of memory.  Whatever cannot be read
 raises CorruptDataError.
 """
 
+from __future__ import annotations
+
 import binascii
 import codecs
 import io
@@ -52,6 +54,17 @@ import random
 import re
 import reprlib
 import struct
+from collections.abc import (
+    Buffer, Callable, Iterable, Iterator, Mapping, Sequence)
+from typing import IO, TYPE_CHECKING, Any, NoReturn
+
+if TYPE_CHECKING:
+    import email.message
+
+    from Mailman.Bouncer import _BounceInfo
+    from Mailman.MailList import MailList
+    from Mailman.Message import Message
+    from Mailman.UserDesc import UserDesc
 
 __all__ = [
     'CorruptDataError', 'Instance', 'MAX_DEPTH', 'MAX_INT_BITS',
@@ -70,7 +83,7 @@ MAX_DEPTH = 1000
 MAX_INT_BITS = 1024
 
 
-def _email_classes():
+def _email_classes() -> list[tuple[str, str]]:
     # Classes of pickled messages: email 2.5/3.0 use capitalised modules
     # (email.Message, email.Errors), email 4 lower-case ones; pickles name
     # the defining module, so email 4's capitalised aliases never occur.
@@ -126,33 +139,33 @@ class Instance:
 
     __slots__ = ('module', 'name', 'state')
 
-    def __init__(self, module, name, state):
+    def __init__(self, module: str, name: str, state: Any) -> None:
         self.module = module
         self.name = name
         self.state = state
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
         if not isinstance(other, Instance):
             return NotImplemented
         return ((self.module, self.name, self.state)
                 == (other.module, other.name, other.state))
 
-    __hash__ = None
+    __hash__ = None  # type: ignore[assignment]
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return 'Instance(%r, %r, %r)' % (self.module, self.name, self.state)
 
-    def __reduce__(self):
+    def __reduce__(self) -> tuple[type[Instance], tuple[str, str, Any]]:
         # Keep copy/deepcopy away from __setstate__, which is for BUILD.
         return (Instance, (self.module, self.name, self.state))
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: Any) -> None:
         # BUILD: merge a dict into the attributes as Python 2 does for a
         # classic instance; keep anything else as the state.
         if type(state) is not dict:
             self.state = state
             return
-        names = {}
+        names: dict[str, Any] = {}
         for key, value in state.items():
             if type(key) is not bytes:
                 raise pickle.UnpicklingError(
@@ -188,26 +201,26 @@ class _Global:
 
     __slots__ = ('_module', '_name')
 
-    def __init__(self, module, name):
+    def __init__(self, module: str, name: str) -> None:
         self._module = module
         self._name = name
 
-    def __call__(self, *args):
+    def __call__(self, *args: Any) -> Instance:
         if args:
             raise pickle.UnpicklingError(
                 '%s.%s called with arguments' % (self._module, self._name))
         return Instance(self._module, self._name, {})
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: Any) -> NoReturn:
         raise pickle.UnpicklingError(
             'BUILD on the class %s.%s' % (self._module, self._name))
 
 
 class _Unpickler(pickle.Unpickler):
-    def __init__(self, fp):
+    def __init__(self, fp: IO[bytes]) -> None:
         super().__init__(fp, fix_imports=False, encoding='bytes')
 
-    def find_class(self, module, name):
+    def find_class(self, module: str, name: str) -> _Global:
         if (module, name) in WHITELIST:
             return _Global(module, name)
         raise pickle.UnpicklingError(
@@ -218,7 +231,7 @@ _repr = reprlib.Repr()
 _repr.maxstring = _repr.maxother = 40
 
 
-def _short(value):
+def _short(value: Any) -> str:
     # For error messages; repr() of a huge int would raise.
     if type(value) is int and value.bit_length() > 64:
         return '<int of %d bits>' % value.bit_length()
@@ -228,13 +241,13 @@ def _short(value):
         return '<%s>' % type(value).__name__
 
 
-def _as_bytes(data):
+def _as_bytes(data: Buffer) -> bytes:
     if type(data) is bytes:
         return data
     return memoryview(data).tobytes()
 
 
-def _py2_key(key):
+def _py2_key(key: Any) -> Any:
     # A dict key as Python 2 compares it: an ASCII str equals the
     # unicode of the same characters, also inside tuples.
     t = type(key)
@@ -256,7 +269,8 @@ class _Frame:
     # of the tallest child container done so far.
     __slots__ = ('obj', 'kind', 'children', 'i', 'n', 'height')
 
-    def __init__(self, obj, kind, children):
+    def __init__(self, obj: Any, kind: type, children: Sequence[Any]
+                 ) -> None:
         self.obj = obj
         self.kind = kind
         self.children = children
@@ -274,17 +288,22 @@ class _Walker:
     through the hooks at the end.
     """
 
-    def __init__(self, for_writing, instances=True):
+    frames: list[_Frame]
+    active: set[int]
+    heights: dict[int, int]
+
+    def __init__(self, for_writing: bool, instances: bool = True) -> None:
         self.for_writing = for_writing
         self.instances = instances
 
-    def fail(self, exc, message):
+    def fail(self, exc: type[Exception] | None, message: str) -> NoReturn:
         message = '%s at %s' % (message, self.where())
         if self.for_writing:
+            assert exc is not None
             raise exc(message)
         raise CorruptDataError(message)
 
-    def where(self):
+    def where(self) -> str:
         steps = ['value']
         for f in self.frames:
             c = f.i - 1
@@ -297,8 +316,9 @@ class _Walker:
                 steps.append('[%d]' % c)
         return ''.join(steps)
 
-    def walk(self, value):
-        self.frames = frames = []
+    def walk(self, value: Any) -> None:
+        frames: list[_Frame] = []
+        self.frames = frames
         self.active = set()     # ids of the containers being walked
         self.heights = {}       # id -> height of a container done
         self.enter(value)
@@ -317,7 +337,7 @@ class _Walker:
             if frames and frames[-1].height < height:
                 frames[-1].height = height
 
-    def enter(self, value):
+    def enter(self, value: Any) -> None:
         t = type(value)
         if t in _SCALARS:
             if t is Unicode and not self.instances:
@@ -354,7 +374,7 @@ class _Walker:
         frames.append(f)
         self.active.add(oid)
 
-    def refuse(self, value, t):
+    def refuse(self, value: Any, t: type) -> NoReturn:
         if not self.for_writing:
             if t is _Global:
                 what = 'a class object'
@@ -367,19 +387,19 @@ class _Walker:
             what = 'a %s' % t.__name__
         self.fail(TypeError, 'cannot store %s for Python 2' % what)
 
-    def check_int(self, value):
+    def check_int(self, value: int) -> None:
         if value.bit_length() > MAX_INT_BITS:
             self.fail(ValueError, 'int of %d bits (more than %d)'
                       % (value.bit_length(), MAX_INT_BITS))
 
-    def check_str(self, value):
+    def check_str(self, value: str) -> bytes:
         try:
             return value.encode('utf-8')
         except UnicodeEncodeError:
             self.fail(TypeError, 'str %s with surrogates (bytes that did '
                       'not decode?)' % _short(value))
 
-    def check_keys(self, value):
+    def check_keys(self, value: dict[Any, Any]) -> None:
         try:
             merged = len(set(map(_py2_key, value))) < len(value)
         except RecursionError:
@@ -388,7 +408,7 @@ class _Walker:
             self.fail(ValueError, 'dict keys that are equal in Python 2 '
                       '(str and unicode)')
 
-    def state_of(self, inst):
+    def state_of(self, inst: Instance) -> Any:
         if not self.for_writing:
             return inst.state
         if (inst.module, inst.name) not in WHITELIST:
@@ -406,22 +426,22 @@ class _Walker:
 
     # Hooks for the pickler.
 
-    def scalar(self, value, t):
+    def scalar(self, value: Any, t: type) -> None:
         if t is int:
             self.check_int(value)
         elif t is str and self.for_writing:
             self.check_str(value)
 
-    def opened(self, frame):
+    def opened(self, frame: _Frame) -> None:
         pass
 
-    def step(self, frame):
+    def step(self, frame: _Frame) -> None:
         pass
 
-    def closed(self, frame):
+    def closed(self, frame: _Frame) -> None:
         pass
 
-    def shared(self, value):
+    def shared(self, value: Any) -> None:
         pass
 
 
@@ -431,7 +451,7 @@ _PUTS = frozenset(['PUT', 'BINPUT', 'LONG_BINPUT'])
 _GETS = frozenset(['GET', 'BINGET', 'LONG_BINGET'])
 
 
-def _prescan(data, start):
+def _prescan(data: bytes, start: int) -> int:
     """Return the end of the pickle in data that begins at start.
 
     Python 3's unpickler grows its memo to the largest PUT index and
@@ -441,8 +461,10 @@ def _prescan(data, start):
     """
     fp = io.BytesIO(data)
     fp.seek(start)
-    memo = set()
+    memo: set[int] = set()
     count = 0
+    arg: Any        # an int for the opcodes looked at
+    pos: Any
     try:
         for op, arg, pos in pickletools.genops(fp):
             count += 1
@@ -469,7 +491,7 @@ def _prescan(data, start):
     return fp.tell()
 
 
-def _load(data, start):
+def _load(data: bytes, start: int) -> tuple[Any, int]:
     end = _prescan(data, start)
     fp = io.BytesIO(data)
     fp.seek(start)
@@ -487,7 +509,7 @@ def _load(data, start):
     return value, end
 
 
-def loads_pickle(data):
+def loads_pickle(data: Buffer) -> Any:
     """Return the value of the one pickle in data (bytes-like), in the
     raw form.
 
@@ -503,7 +525,7 @@ def loads_pickle(data):
     return value
 
 
-def load_pickle(fp):
+def load_pickle(fp: IO[bytes]) -> Any:
     """Read one pickle from the seekable binary file fp, as loads_pickle(),
     leaving fp at the end of the pickle (queue entries hold two).
 
@@ -517,14 +539,14 @@ def load_pickle(fp):
     return value
 
 
-def load_pickles(fp):
+def load_pickles(fp: IO[bytes]) -> Iterator[Any]:
     """Read the rest of the binary file fp now and return an iterator over
     the raw values of the pickles in it (bounce events are such a stream).
     """
     return _iter_pickles(_as_bytes(fp.read()))
 
 
-def _iter_pickles(data):
+def _iter_pickles(data: bytes) -> Iterator[Any]:
     start = 0
     while start < len(data):
         value, start = _load(data, start)
@@ -533,7 +555,7 @@ def _iter_pickles(data):
 
 # Writing pickles
 
-def _repr_str(data):
+def _repr_str(data: bytes) -> bytes:
     # Python 2's repr() of a str, as protocol 0 writes it after 'S'.
     quote = b"'"
     if b"'" in data and b'"' not in data:
@@ -542,7 +564,7 @@ def _repr_str(data):
     return quote + b''.join([table[c] for c in data]) + quote
 
 
-def _repr_table(quote):
+def _repr_table(quote: bytes) -> list[bytes]:
     table = []
     for c in range(256):
         b = bytes([c])
@@ -564,7 +586,7 @@ def _repr_table(quote):
 _REPR_TABLES = {q: _repr_table(q) for q in (b"'", b'"')}
 
 
-def _raw_unicode_escape(text):
+def _raw_unicode_escape(text: str) -> bytes:
     # As cPickle protocol 0: backslash and newline escaped too.
     return (text.replace('\\', '\\u005c').replace('\n', '\\u000a')
             .encode('raw_unicode_escape'))
@@ -591,22 +613,22 @@ class _Pickler(_Walker):
     many places, so its files mostly share them too).
     """
 
-    def __init__(self, protocol):
+    def __init__(self, protocol: int) -> None:
         _Walker.__init__(self, for_writing=True)
         self.binary = protocol == 1
         self.buf = bytearray()
         self.count = 0          # memo indices handed out
-        self.memo = {}          # id or (module, name) -> index
-        self.bytes_memo = {}    # bytes value -> index
-        self.str_memo = {}      # str value -> index
-        self.keep = []          # objects made here, alive while memoised
+        self.memo: dict[Any, int] = {}  # id or (module, name) -> index
+        self.bytes_memo: dict[bytes, int] = {}  # bytes value -> index
+        self.str_memo: dict[str, int] = {}  # str value -> index
+        self.keep: list[Any] = []   # objects made here, alive while memoised
 
-    def dump(self, value):
+    def dump(self, value: Any) -> bytes:
         self.walk(value)
         self.buf += b'.'
         return bytes(self.buf)
 
-    def put(self, key, memo=None):
+    def put(self, key: Any, memo: dict[Any, int] | None = None) -> None:
         self.count += 1
         index = self.count
         (self.memo if memo is None else memo)[key] = index
@@ -617,7 +639,7 @@ class _Pickler(_Walker):
         else:
             self.buf += b'r' + _pack_i(index)
 
-    def get(self, index):
+    def get(self, index: int) -> None:
         if not self.binary:
             self.buf += b'g%d\n' % index
         elif index < 256:
@@ -625,7 +647,7 @@ class _Pickler(_Walker):
         else:
             self.buf += b'j' + _pack_i(index)
 
-    def scalar(self, value, t):
+    def scalar(self, value: Any, t: type) -> None:
         buf = self.buf
         if t is bytes:
             shared = len(value) >= _MIN_SHARED
@@ -689,14 +711,14 @@ class _Pickler(_Walker):
         else:
             buf += b'N'
 
-    def state_of(self, inst):
+    def state_of(self, inst: Instance) -> dict[bytes, Any]:
         # A new dict: kept alive so that no later container reuses its id.
         state = {k.encode('ascii'): v
                  for k, v in _Walker.state_of(self, inst).items()}
         self.keep.append(state)
         return state
 
-    def opened(self, f):
+    def opened(self, f: _Frame) -> None:
         buf = self.buf
         kind = f.kind
         if kind is list:
@@ -729,7 +751,7 @@ class _Pickler(_Walker):
                                        inst.name.encode())
             self.put(id(inst))
 
-    def step(self, f):
+    def step(self, f: _Frame) -> None:
         # APPEND/SETITEM one by one at protocol 0; batches of up to 1000
         # at protocol 1 (a batch of one without MARK), as cPickle does.
         kind = f.kind
@@ -755,7 +777,7 @@ class _Pickler(_Walker):
         if i < n and i % 1000 == 0 and n - i > 1:
             self.buf += b'('
 
-    def closed(self, f):
+    def closed(self, f: _Frame) -> None:
         if f.kind is tuple:
             if f.n:
                 self.buf += b't'
@@ -763,7 +785,7 @@ class _Pickler(_Walker):
         elif f.kind is Instance:
             self.buf += b'b'
 
-    def shared(self, value):
+    def shared(self, value: Any) -> None:
         index = self.memo.get(id(value))
         if index is not None:
             self.get(index)
@@ -772,7 +794,7 @@ class _Pickler(_Walker):
             self.buf += b')' if self.binary else b'(t'
 
 
-def dumps_pickle(value, protocol):
+def dumps_pickle(value: Any, protocol: int) -> bytes:
     """Return the raw value pickled for Python 2 at protocol 0 or 1.
 
     Only the exact raw-form types are accepted (no subclasses except
@@ -787,7 +809,7 @@ def dumps_pickle(value, protocol):
     return _Pickler(protocol).dump(value)
 
 
-def dump_pickle(value, fp, protocol):
+def dump_pickle(value: Any, fp: IO[bytes], protocol: int) -> None:
     fp.write(dumps_pickle(value, protocol))
 
 
@@ -803,12 +825,12 @@ class _MarshalReader:
     allocated from a length before the data for it has been seen.
     """
 
-    def __init__(self, data):
+    def __init__(self, data: bytes) -> None:
         self.data = data
         self.pos = 0
-        self.interned = []
+        self.interned: list[bytes] = []
 
-    def read(self, n):
+    def read(self, n: int) -> bytes:
         if n < 0 or self.pos + n > len(self.data):
             raise CorruptDataError('marshal data truncated at %d'
                                    % self.pos)
@@ -816,16 +838,16 @@ class _MarshalReader:
         self.pos += n
         return data
 
-    def int32(self):
+    def int32(self) -> int:
         return struct.unpack('<i', self.read(4))[0]
 
-    def count(self):
+    def count(self) -> int:
         n = self.int32()
         if n < 0:
             raise CorruptDataError('negative length at %d' % (self.pos - 4))
         return n
 
-    def scalar(self, code):
+    def scalar(self, code: bytes) -> Any:
         if code == b'N':
             return None
         if code == b'T':
@@ -842,7 +864,7 @@ class _MarshalReader:
                 raise CorruptDataError('long of %d digits (more than %d '
                                        'bits)' % (abs(n), MAX_INT_BITS))
             digits = self.read(2 * abs(n))
-            value = 0
+            value: Any = 0
             for i in range(abs(n) - 1, -1, -1):
                 digit = digits[2 * i] | digits[2 * i + 1] << 8
                 if digit >= 1 << 15:
@@ -882,9 +904,9 @@ class _MarshalReader:
         raise CorruptDataError('unknown or unsupported marshal type %r at %d'
                                % (code, self.pos - 1))
 
-    def load(self):
+    def load(self) -> Any:
         # Frames: (kind, items, count) or (dict, dict, [pending key]).
-        stack = []
+        stack: list[Any] = []
         while True:
             code = self.read(1)
             if code in b'([{':
@@ -899,7 +921,7 @@ class _MarshalReader:
                 if n:
                     stack.append((kind, [], n))
                     continue
-                value = kind()
+                value: Any = kind()
             elif code == b'0':
                 if not stack or stack[-1][0] is not dict \
                         or stack[-1][2][0] is not _NO_KEY:
@@ -931,10 +953,10 @@ class _MarshalReader:
                 return value
 
 
-_NO_KEY = object()
+_NO_KEY: Any = object()
 
 
-def loads_marshal(data):
+def loads_marshal(data: Buffer) -> Any:
     """Return the raw value of the Python 2 marshal blob data (bytes-like,
     version 0 to 2).  Raises CorruptDataError if it cannot be read.
     """
@@ -946,11 +968,11 @@ def loads_marshal(data):
     return value
 
 
-def load_marshal(fp):
+def load_marshal(fp: IO[bytes]) -> Any:
     return loads_marshal(fp.read())
 
 
-def dumps_marshal(value):
+def dumps_marshal(value: Any) -> bytes:
     """Return the raw value (without Instances) marshalled for Python 2.
 
     Python 3's marshal at version 2 is what Python 2.7 writes, except
@@ -960,7 +982,7 @@ def dumps_marshal(value):
     return marshal.dumps(value, 2)
 
 
-def dump_marshal(value, fp):
+def dump_marshal(value: Any, fp: IO[bytes]) -> None:
     fp.write(dumps_marshal(value))
 
 
@@ -972,7 +994,7 @@ def dump_marshal(value, fp):
 # So the state is flattened to the text Python 2.7's generator, as
 # Mailman used it, would have written, and that text is parsed.
 
-def message_from_raw(obj):
+def message_from_raw(obj: Any) -> Message:
     """Return the Mailman.Message.Message for a stored message in the raw
     form: its text (bytes) or an Instance of a message class.
 
@@ -988,6 +1010,7 @@ def message_from_raw(obj):
     try:
         if type(obj) is bytes:
             return _parse(obj)
+        assert isinstance(obj, Instance)
         top = _Py2Message(obj, _MessageContext())
         msg = _parse(_flatten(top))
     except RecursionError as e:
@@ -1005,7 +1028,7 @@ def message_from_raw(obj):
     return msg
 
 
-def _parse(text):
+def _parse(text: bytes) -> Message:
     # The parser raises on some undecodable parameters (e.g. an RFC 2231
     # boundary in a non-ASCII charset name).
     from Mailman import Message
@@ -1018,7 +1041,7 @@ def _parse(text):
                                % (e.__class__.__name__, e)) from e
 
 
-def message_to_raw(msg):
+def message_to_raw(msg: object) -> bytes:
     """Return the text (bytes) to store for a message, as
     as_stored_bytes() makes it, also for a plain email.message.Message.
     """
@@ -1044,19 +1067,20 @@ _CHARSET_CLASSES = frozenset([('email.Charset', 'Charset'),
                               ('email.charset', 'Charset')])
 
 
-def _is_message(inst):
+def _is_message(inst: Instance) -> bool:
     return ((inst.module, inst.name) in WHITELIST
             and (inst.module in _MESSAGE_MODULES
                  or inst.module.startswith(('email.MIME', 'email.mime.'))))
 
 
-def _is_defect(inst):
+def _is_defect(inst: Any) -> bool:
     return (isinstance(inst, Instance)
             and (inst.module, inst.name) in WHITELIST
             and inst.module in ('email.Errors', 'email.errors'))
 
 
-def _state(inst, required, optional):
+def _state(inst: Instance, required: Sequence[str],
+           optional: Sequence[str]) -> dict[str, Any]:
     state = inst.state
     what = '%s.%s' % (inst.module, inst.name)
     if type(state) is not dict:
@@ -1071,7 +1095,7 @@ def _state(inst, required, optional):
     return state
 
 
-def _py2_str(value):
+def _py2_str(value: Any) -> bytes:
     # As Python 2 wrote it: unicode only if ASCII (implicit encoding).
     if type(value) is bytes:
         return value
@@ -1084,7 +1108,7 @@ def _py2_str(value):
                            % _short(value))
 
 
-def _text(value):
+def _text(value: Any) -> str:
     if type(value) is bytes:
         return value.decode('ascii', 'surrogateescape')
     if type(value) is str:
@@ -1106,15 +1130,16 @@ _MESSAGE_RESERVED = frozenset(['policy'])
 
 
 class _MessageContext:
-    def __init__(self):
-        self.seen = set()
-        self.dropped = []
+    def __init__(self) -> None:
+        self.seen: set[int] = set()
+        self.dropped: list[str] = []
 
 
 class _Py2Message:
     """A checked message of Python 2's email package."""
 
-    def __init__(self, inst, context, depth=0):
+    def __init__(self, inst: Instance, context: _MessageContext,
+                 depth: int = 0) -> None:
         if depth > _MAX_PARTS_DEPTH:
             raise CorruptDataError('message parts nested deeper than %d '
                                    'levels' % _MAX_PARTS_DEPTH)
@@ -1142,7 +1167,7 @@ class _Py2Message:
         headers = state['_headers']
         if type(headers) is not list:
             raise CorruptDataError('message headers %s' % _short(headers))
-        self.headers = []
+        self.headers: list[tuple[Any, Any]] = []
         for item in headers:
             if type(item) is not tuple or len(item) != 2:
                 raise CorruptDataError('message header %s' % _short(item))
@@ -1193,7 +1218,7 @@ class _Py2Message:
             if not _is_defect(defect):
                 raise CorruptDataError('message defect %s' % _short(defect))
             _state(defect, (), ('line',))
-        self.extra = {}
+        self.extra: dict[str, Any] = {}
         if 'recips' in state:
             recips = state['recips']
             if type(recips) not in (list, tuple):
@@ -1203,12 +1228,13 @@ class _Py2Message:
             self.extra['_sender'] = _text(state['_sender'])
 
     @staticmethod
-    def part(inst, context, depth):
+    def part(inst: Any, context: _MessageContext, depth: int
+             ) -> _Py2Message:
         if not isinstance(inst, Instance) or not _is_message(inst):
             raise CorruptDataError('message part %s' % _short(inst))
         return _Py2Message(inst, context, depth + 1)
 
-    def handler(self):
+    def handler(self) -> bytes:
         # As Python 2.7's Generator._dispatch().
         main, sub = self.content_type().split(b'/')
         specific = (main + b'_' + sub).replace(b'-', b'_')
@@ -1216,7 +1242,7 @@ class _Py2Message:
             return specific
         return main.replace(b'-', b'_')
 
-    def flattened_parts(self):
+    def flattened_parts(self) -> list[_Py2Message]:
         handler = self.handler()
         payload = self.payload
         if handler in (b'multipart', b'multipart_signed'):
@@ -1229,14 +1255,14 @@ class _Py2Message:
             return payload[:1] if type(payload) is list else []
         return []
 
-    def get(self, name, failobj=None):
+    def get(self, name: bytes, failobj: Any = None) -> Any:
         name = name.lower()
         for h, v in self.headers:
             if _py2_str(h).lower() == name:
                 return v
         return failobj
 
-    def content_type(self):
+    def content_type(self) -> bytes:
         # Python 2.7's get_content_type(), which failed on a non-string.
         missing = object()
         value = self.get(b'content-type', missing)
@@ -1251,7 +1277,7 @@ class _Py2Message:
             return b'text/plain'
         return ctype
 
-    def boundary(self):
+    def boundary(self) -> bytes | None:
         # Python 2.7's get_boundary() with collapse_rfc2231_value(), as
         # bytes.
         from email.utils import unquote
@@ -1272,10 +1298,10 @@ class _Py2Message:
             return _param_bytes(unquote(value)).rstrip()
         return _py2_str(unquote(value).rstrip())
 
-    def set_boundary(self, boundary):
+    def set_boundary(self, boundary: bytes) -> None:
         # Like Message.set_boundary(), every Content-Type header gets
         # the first one's parameters with the new boundary.
-        def set_boundary(helper):
+        def set_boundary(helper: email.message.Message) -> Any:
             helper.set_boundary(boundary.decode('ascii'))
             return helper.get('content-type')
         value = self._with_ctype(set_boundary)
@@ -1284,7 +1310,8 @@ class _Py2Message:
         self.headers = [(h, value if _py2_str(h).lower() == b'content-type'
                          else v) for h, v in self.headers]
 
-    def _with_ctype(self, function):
+    def _with_ctype(self, function: Callable[[email.message.Message], Any]
+                    ) -> Any:
         # Python 3's parameter parsing is the same as Python 2's.
         import email.errors
         import email.message
@@ -1299,7 +1326,7 @@ class _Py2Message:
                                    ) from e
 
     @staticmethod
-    def _encode(value):
+    def _encode(value: str) -> bytes:
         try:
             return value.encode('ascii', 'surrogateescape')
         except UnicodeEncodeError:
@@ -1307,7 +1334,7 @@ class _Py2Message:
                                    'text of bytes' % _short(value)) from None
 
 
-def _param_bytes(text):
+def _param_bytes(text: str) -> bytes:
     # Python 3 gives %-escaped RFC 2231 bytes as Latin-1 characters.
     try:
         return text.encode('latin-1', 'surrogateescape')
@@ -1325,21 +1352,22 @@ _HEADER_QP_SAFE = frozenset(b'-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRS'
 _EMBEDDED_HEADER = re.compile(rb'\n[^ \t]+:')
 
 
-def _fix_eols(s):
+def _fix_eols(s: bytes) -> bytes:
     s = re.sub(rb'(?<!\r)\n', b'\r\n', s)
     return re.sub(rb'\r(?!\n)', b'\r\n', s)
 
 
-def _base64_len(s):
+def _base64_len(s: bytes) -> int:
     groups, leftover = divmod(len(s), 3)
     return groups * 4 + (4 if leftover else 0)
 
 
-def _header_quopri_len(s):
+def _header_quopri_len(s: bytes) -> int:
     return sum([1 if c in _HEADER_QP_SAFE else 3 for c in s])
 
 
-def _max_append(lines, s, maxlen, extra=b''):
+def _max_append(lines: list[bytes], s: bytes, maxlen: int,
+                extra: bytes = b'') -> None:
     if not lines:
         lines.append(s.lstrip())
     elif len(lines[-1]) + len(s) <= maxlen:
@@ -1348,10 +1376,10 @@ def _max_append(lines, s, maxlen, extra=b''):
         lines.append(s.lstrip())
 
 
-def _qp_header_encode(header, charset):
+def _qp_header_encode(header: bytes, charset: bytes) -> bytes:
     if not header:
         return header
-    quoted = []
+    quoted: list[bytes] = []
     for c in _fix_eols(header):
         if c == 32:
             piece = b'_'
@@ -1363,7 +1391,7 @@ def _qp_header_encode(header, charset):
     return b'\n '.join([b'=?%s?q?%s?=' % (charset, line) for line in quoted])
 
 
-def _base64_header_encode(header, charset):
+def _base64_header_encode(header: bytes, charset: bytes) -> bytes:
     if not header:
         return header
     header = _fix_eols(header)
@@ -1379,13 +1407,13 @@ def _base64_header_encode(header, charset):
 
 
 # email's pseudo charset 8bit: Python 2 left such strings alone.
-_NO_CODEC = object()
+_NO_CODEC: Any = object()
 # Codecs of the JapaneseCodecs and KoreanCodecs packages that early 2.1
 # releases installed, mapped to Python 3's codecs of the same names.
 _PACKAGE_CODECS = ('japanese.', 'korean.')
 
 
-def _codec(value):
+def _codec(value: Any) -> str | None:
     if value is None:
         return None
     name = _ascii_charset_name(value)
@@ -1400,7 +1428,7 @@ def _codec(value):
     return name
 
 
-def _py2_utf8_errors(exc):
+def _py2_utf8_errors(exc: UnicodeError) -> tuple[str | bytes, int]:
     # Python 2's UTF-8 codec took encoded surrogates for characters and
     # wrote lone surrogates; anything else that does not decode becomes
     # U+FFFD, as with 'replace'.
@@ -1423,7 +1451,7 @@ def _py2_utf8_errors(exc):
 codecs.register_error('mailman.storage.py2utf8', _py2_utf8_errors)
 
 
-def _ascii_charset_name(value):
+def _ascii_charset_name(value: Any) -> str:
     try:
         return _py2_str(value).decode('ascii')
     except UnicodeDecodeError:
@@ -1433,7 +1461,7 @@ def _ascii_charset_name(value):
 class _Py2Charset:
     """A Charset of Python 2's email package."""
 
-    def __init__(self, inst):
+    def __init__(self, inst: Instance) -> None:
         state = _state(inst, ('input_charset', 'header_encoding',
                               'body_encoding', 'output_charset',
                               'input_codec', 'output_codec'), ())
@@ -1449,26 +1477,28 @@ class _Py2Charset:
         self.input_codec = _codec(state['input_codec'])
         self.output_codec = _codec(state['output_codec'])
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
         return self.input_charset.lower() == other
 
-    def get_output_charset(self):
+    def get_output_charset(self) -> bytes:
         return (self.output_charset or self.input_charset).encode('ascii')
 
-    def to_splittable(self, s):
+    def to_splittable(self, s: Any) -> bytes | str:
         codec = self.input_codec
         if type(s) is str or codec is None or codec is _NO_CODEC:
             return s
         return self._recode(s.decode, codec)
 
-    def from_splittable(self, ustr, to_output=True):
+    def from_splittable(self, ustr: bytes | str, to_output: bool = True
+                        ) -> bytes | str:
         codec = self.output_codec if to_output else self.input_codec
         if type(ustr) is not str or codec is None or codec is _NO_CODEC:
             return ustr
         return self._recode(ustr.encode, codec)
 
     @staticmethod
-    def _recode(method, codec):
+    def _recode(method: Callable[[str, str], bytes | str], codec: str
+                ) -> bytes | str:
         errors = 'replace'
         if codecs.lookup(codec).name == 'utf-8':
             errors = 'mailman.storage.py2utf8'
@@ -1478,7 +1508,7 @@ class _Py2Charset:
             raise CorruptDataError('cannot recode a header in %s: %s'
                                    % (codec, e)) from e
 
-    def encoded_header_len(self, s):
+    def encoded_header_len(self, s: bytes | str) -> int:
         s = _py2_str(s)
         cset = self.get_output_charset()
         if self.header_encoding == _BASE64:
@@ -1490,7 +1520,7 @@ class _Py2Charset:
                     + _MISC_LEN)
         return len(s)
 
-    def header_encode(self, s):
+    def header_encode(self, s: bytes | str) -> bytes:
         s = _py2_str(s)
         cset = self.get_output_charset()
         if self.header_encoding == _BASE64:
@@ -1516,7 +1546,8 @@ _UTF8 = {'input_charset': b'utf-8', 'header_encoding': _SHORTEST,
 _MAX_HEADER_LINES = 1000
 
 
-def _split_ascii(s, firstlen, restlen, cws, splitchars):
+def _split_ascii(s: bytes, firstlen: int, restlen: int, cws: bytes,
+                 splitchars: str) -> list[bytes]:
     # Mailman.Message._split_ascii() on bytes, minus the empty last line
     # it gives where Python 2's str.splitlines() gives none.
     from Mailman.Message import _split_ascii as split_text
@@ -1534,14 +1565,15 @@ class _Py2Header:
     (Python 3's Header joins and folds the chunks differently).
     """
 
-    def __init__(self, chunks, firstlinelen, maxlinelen, cws):
+    def __init__(self, chunks: list[tuple[bytes | str, _Py2Charset]],
+                 firstlinelen: int, maxlinelen: int, cws: bytes) -> None:
         self.chunks = chunks
         self.firstlinelen = firstlinelen
         self.maxlinelen = maxlinelen
         self.cws = cws
 
     @classmethod
-    def from_state(cls, inst):
+    def from_state(cls, inst: Instance) -> _Py2Header:
         state = _state(inst, ('_chunks', '_continuation_ws',
                               '_firstlinelen', '_maxlinelen'), ('_charset',))
         default = state.get('_charset')
@@ -1576,10 +1608,11 @@ class _Py2Header:
                    cws)
 
     @classmethod
-    def from_value(cls, value, name, maxlinelen):
+    def from_value(cls, value: Any, name: bytes, maxlinelen: int
+                   ) -> _Py2Header:
         # Header(value, maxlinelen=maxlinelen, header_name=name).
         if type(value) is bytes:
-            chunk = (value, _USASCII)
+            chunk: tuple[bytes, dict[str, Any]] = (value, _USASCII)
         elif value.isascii():
             chunk = (value.encode('ascii'), _USASCII)
         else:
@@ -1588,7 +1621,8 @@ class _Py2Header:
         return cls([(chunk[0], charset)], maxlinelen - len(name) - 2,
                    maxlinelen - 1, b' ')
 
-    def _split(self, s, charset, maxlinelen, splitchars):
+    def _split(self, s: bytes | str, charset: _Py2Charset, maxlinelen: int,
+               splitchars: str) -> list[tuple[bytes | str, _Py2Charset]]:
         # Header._split() as a loop; Python 2 recursed once per line and
         # failed beyond about a thousand lines, so this fails there too.
         out = []
@@ -1630,7 +1664,8 @@ class _Py2Header:
             maxlinelen = self.maxlinelen
 
     @staticmethod
-    def _binsplit(splittable, charset, maxlinelen):
+    def _binsplit(splittable: bytes | str, charset: _Py2Charset,
+                  maxlinelen: int) -> tuple[bytes | str, bytes | str]:
         # No prefix longer than maxlinelen can fit, so start the search
         # there; same result as Python 2's.
         i = 0
@@ -1645,8 +1680,8 @@ class _Py2Header:
         return (charset.from_splittable(splittable[:i], False),
                 charset.from_splittable(splittable[i:], False))
 
-    def encode(self, splitchars=';, '):
-        newchunks = []
+    def encode(self, splitchars: str = ';, ') -> bytes:
+        newchunks: list[tuple[bytes | str, _Py2Charset]] = []
         maxlinelen = self.firstlinelen
         lastlen = 0
         for s, charset in self.chunks:
@@ -1660,7 +1695,7 @@ class _Py2Header:
             lastchunk, lastcharset = newchunks[-1]
             lastlen = lastcharset.encoded_header_len(lastchunk)
         # Header._encode_chunks()
-        chunks = []
+        chunks: list[bytes] = []
         for header, charset in newchunks:
             if not header:
                 continue
@@ -1680,9 +1715,9 @@ class _Py2Header:
         return value
 
 
-def _flatten(top):
+def _flatten(top: _Py2Message) -> bytes:
     # Deepest parts first, without recursion.
-    texts = {}
+    texts: dict[int, bytes] = {}
     stack = [(top, False)]
     while stack:
         msg, ready = stack.pop()
@@ -1700,21 +1735,21 @@ class _Py2Generator:
     folded at 78 columns, part headers not at all, nothing mangled.
     texts holds the already flattened parts, by id."""
 
-    def __init__(self, top, texts):
+    def __init__(self, top: bool, texts: dict[int, bytes]) -> None:
         self.top = top
         self.texts = texts
 
-    def flatten(self, msg):
+    def flatten(self, msg: _Py2Message) -> bytes:
         # An empty envelope header (Python 2 made one up) is left out.
-        out = []
+        out: list[bytes] = []
         if self.top and msg.unixfrom:
             out.append(_py2_str(msg.unixfrom) + b'\n')
         self.write(msg, out)
         return b''.join(out)
 
-    def write(self, msg, out):
+    def write(self, msg: _Py2Message, out: list[bytes]) -> None:
         # The body first: a new boundary goes into the headers.
-        body = []
+        body: list[bytes] = []
         self.dispatch(msg, body)
         for name, value in msg.headers:
             name = _py2_str(name)
@@ -1738,7 +1773,7 @@ class _Py2Generator:
         out.append(b'\n')
         out.extend(body)
 
-    def dispatch(self, msg, out):
+    def dispatch(self, msg: _Py2Message, out: list[bytes]) -> None:
         handler = msg.handler()
         if handler in (b'multipart', b'multipart_signed'):
             self.multipart(msg, out)
@@ -1749,7 +1784,7 @@ class _Py2Generator:
         else:
             self.text(msg, out)
 
-    def text(self, msg, out):
+    def text(self, msg: _Py2Message, out: list[bytes]) -> None:
         if msg.payload is None:
             return
         if type(msg.payload) not in (bytes, str):
@@ -1757,10 +1792,10 @@ class _Py2Generator:
                                    'Python 2 wanted one')
         out.append(_py2_str(msg.payload))
 
-    def child(self, msg):
+    def child(self, msg: _Py2Message) -> bytes:
         return self.texts[id(msg)]
 
-    def multipart(self, msg, out):
+    def multipart(self, msg: _Py2Message, out: list[bytes]) -> None:
         subparts = msg.payload
         if subparts is None:
             subparts = []
@@ -1786,7 +1821,7 @@ class _Py2Generator:
         if msg.epilogue is not None:
             out.append(_py2_str(msg.epilogue))
 
-    def delivery_status(self, msg, out):
+    def delivery_status(self, msg: _Py2Message, out: list[bytes]) -> None:
         if type(msg.payload) is not list:
             raise CorruptDataError('a message/delivery-status payload that '
                                    'is not a list of parts')
@@ -1800,7 +1835,7 @@ class _Py2Generator:
                 blocks.append(text)
         out.append(b'\n'.join(blocks))
 
-    def message(self, msg, out):
+    def message(self, msg: _Py2Message, out: list[bytes]) -> None:
         payload = msg.payload
         if type(payload) is list:
             if not payload:
@@ -1814,7 +1849,7 @@ class _Py2Generator:
                                    % _short(payload))
 
 
-def _make_boundary(text):
+def _make_boundary(text: bytes) -> bytes:
     # As Python 2.7's email.generator._make_boundary().
     token = random.randrange(2 ** 63 - 1)
     boundary = b'=' * 15 + b'%019d' % token + b'=='
@@ -1849,7 +1884,7 @@ _RECODED_BEFORE = 108
 _OLD_CHARSETS = {'ro': 'iso-8859-2', 'ru': 'koi8-r'}
 
 
-def config_charset(language):
+def config_charset(language: str) -> str:
     """Return the charset of a list's text for its preferred language.
 
     ISO-8859-1 stands for US-ASCII, as in Utils.canonstr() (browsers of
@@ -1867,7 +1902,7 @@ def config_charset(language):
     return charset
 
 
-def _is_us_ascii(language):
+def _is_us_ascii(language: str) -> bool:
     # Whether the pages of language are in US-ASCII (for which
     # config_charset() gives ISO-8859-1).
     from Mailman import mm_cfg
@@ -1880,7 +1915,7 @@ def _is_us_ascii(language):
 _LATIN1_ESCAPES = dict((c, 0xdc00 + c) for c in range(0x80, 0x100))
 
 
-def text_as_stored(value, language):
+def text_as_stored(value: Any, language: str) -> Any:
     """Return TEXT-rule value (a string, or lists and tuples of them) as
     the bytes 2.1.39 wrote into its pages.
 
@@ -1892,7 +1927,7 @@ def text_as_stored(value, language):
     return _escape_latin1(value)
 
 
-def _escape_latin1(value):
+def _escape_latin1(value: Any) -> Any:
     if isinstance(value, str):
         return value.translate(_LATIN1_ESCAPES)
     if isinstance(value, (list, tuple)):
@@ -1900,7 +1935,7 @@ def _escape_latin1(value):
     return value
 
 
-def _has_surrogates(s):
+def _has_surrogates(s: str) -> bool:
     try:
         s.encode('utf-8')
     except UnicodeEncodeError:
@@ -1908,7 +1943,7 @@ def _has_surrogates(s):
     return False
 
 
-def _encode_text(s, charset):
+def _encode_text(s: str, charset: str) -> bytes:
     # A character charset lacks becomes an XML character reference, as
     # a browser sends it.
     try:
@@ -1931,24 +1966,24 @@ class _StrRule:
     # it is the rule's own form.
     remember = False
 
-    def __init__(self, name, ascii=False):
+    def __init__(self, name: str, ascii: bool = False) -> None:
         self.name = name
         self.ascii = ascii
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return self.name
 
-    def decode(self, raw, ctx):
+    def decode(self, raw: Any, ctx: _Context) -> str:
         if type(raw) is str:
             return raw
         if self.ascii:
             return raw.decode('ascii', 'surrogateescape')
         return raw.decode(ctx.charset, 'surrogateescape')
 
-    def unicode(self, s, ctx):
+    def unicode(self, s: str, ctx: _Context) -> bool:
         return False
 
-    def encode(self, s, ctx):
+    def encode(self, s: str, ctx: _Context) -> bytes | str:
         if self.unicode(s, ctx):
             if not _has_surrogates(s):
                 return s
@@ -1963,7 +1998,7 @@ _OTHER_SURROGATE = re.compile('[\ud800-\udc7f\udd00-\udfff]')
 
 
 class _AsciiRule(_StrRule):
-    def encode(self, s, ctx):
+    def encode(self, s: str, ctx: _Context) -> bytes:
         try:
             return s.encode('ascii', 'surrogateescape')
         except UnicodeEncodeError:
@@ -1973,7 +2008,7 @@ class _AsciiRule(_StrRule):
 
 class _NameRule(_StrRule):
     # The web stores names as unicode (Utils.canonstr()).
-    def unicode(self, s, ctx):
+    def unicode(self, s: str, ctx: _Context) -> bool:
         return True
 
 
@@ -1982,13 +2017,13 @@ class _PrefixRule(_StrRule):
     # string, and stays one after real_name changes.
     remember = True
 
-    def unicode(self, s, ctx):
+    def unicode(self, s: str, ctx: _Context) -> bool:
         return s != ctx.default_prefix
 
 
 class _NonAsciiUnicodeRule(_StrRule):
     # The Privacy page stores header filter patterns as unicode.
-    def unicode(self, s, ctx):
+    def unicode(self, s: str, ctx: _Context) -> bool:
         return not s.isascii()
 
 
@@ -1996,11 +2031,12 @@ class ConfigRule:
     """The rules for an attribute's strings: keys applies to the keys of
     a top-level dict only, value to everything else."""
 
-    def __init__(self, value, keys=None):
+    def __init__(self, value: _StrRule, keys: _StrRule | None = None
+                 ) -> None:
         self.value = value
         self.keys = keys or value
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         if self.keys is self.value:
             return 'ConfigRule(%r)' % (self.value,)
         return 'ConfigRule(%r, keys=%r)' % (self.value, self.keys)
@@ -2203,20 +2239,24 @@ class ConfigForms:
     nothing Python 2 can see.
     """
 
-    def __init__(self):
-        self.attributes = {}    # name -> raw value
-        self.items = {}         # name -> {key: (raw key, raw value)}
+    def __init__(self) -> None:
+        self.attributes: dict[str, Any] = {}    # name -> raw value
+        # name -> {key: (raw key, raw value)}
+        self.items: dict[str, dict[Any, tuple[Any, Any]]] = {}
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return '<ConfigForms of %d attributes and %d items>' % (
             len(self.attributes), sum(map(len, self.items.values())))
 
 
 class _Context:
-    def __init__(self, language, attributes):
+    default_prefix: str | None
+
+    def __init__(self, language: str, attributes: Mapping[str, Any]
+                 ) -> None:
         from Mailman import mm_cfg
         self.charset = config_charset(language)
-        self.subject_charset = None     # see _SubjectRule
+        self.subject_charset: str | None = None     # see _SubjectRule
         try:
             self.default_prefix = mm_cfg.DEFAULT_SUBJECT_PREFIX % attributes
         except (KeyError, TypeError, ValueError):
@@ -2225,19 +2265,21 @@ class _Context:
         # By (id, rule), each keeping its string alive: a string a pickle
         # refers to many times is converted once, so memory stays
         # proportional to the file.
-        self.decoded = {}
-        self.encoded = {}
+        self.decoded: dict[tuple[int, _StrRule], list[Any]] = {}
+        self.encoded: dict[tuple[int, _StrRule], tuple[str, bytes | str]] = {}
 
 
 _BOUNCE_INFO = ('Mailman.Bouncer', '_BounceInfo')
 
 
-def _bounce_info_class():
+def _bounce_info_class() -> type[_BounceInfo]:
     from Mailman.Bouncer import _BounceInfo
     return _BounceInfo
 
 
-def _decode(raw, rule, ctx, memo, depth):
+def _decode(raw: Any, rule: _StrRule, ctx: _Context,
+            memo: dict[tuple[int, _StrRule], tuple[Any, bool]],
+            depth: int) -> Any:
     # Clears ctx.exact when a string would not be written back as read.
     t = type(raw)
     if t is bytes or t is str:
@@ -2299,7 +2341,9 @@ def _decode(raw, rule, ctx, memo, depth):
     return value
 
 
-def _encode(value, rule, ctx, memo, depth, where):
+def _encode(value: Any, rule: _StrRule, ctx: _Context,
+            memo: dict[tuple[int, _StrRule], Any], depth: int,
+            where: str) -> Any:
     t = type(value)
     if t is ByteString:
         return _encode_text(value, ctx.charset)
@@ -2309,7 +2353,7 @@ def _encode(value, rule, ctx, memo, depth, where):
         if seen is not None:
             return seen[1]
         try:
-            raw = rule.encode(value, ctx)
+            raw: Any = rule.encode(value, ctx)
         except ValueError as e:
             raise ValueError('cannot store %s: %s' % (where, e)) from None
         ctx.encoded[key] = (value, raw)
@@ -2348,7 +2392,7 @@ def _encode(value, rule, ctx, memo, depth, where):
     return raw
 
 
-def _as_read(raw, memo):
+def _as_read(raw: Any, memo: dict[int, Any]) -> Any:
     # A raw value as read, ready to be written again (see Unicode).
     t = type(raw)
     if t is str:
@@ -2358,7 +2402,7 @@ def _as_read(raw, memo):
     if id(raw) in memo:
         return memo[id(raw)]
     if t is list:
-        value = [_as_read(x, memo) for x in raw]
+        value: Any = [_as_read(x, memo) for x in raw]
     elif t is tuple:
         value = tuple([_as_read(x, memo) for x in raw])
     elif t is dict:
@@ -2373,7 +2417,7 @@ def _as_read(raw, memo):
     return value
 
 
-def _same(a, b, depth=0):
+def _same(a: Any, b: Any, depth: int = 0) -> bool:
     # Equal with the same types throughout (1, 1.0 and True differ).
     t = type(a)
     if t is not type(b):
@@ -2398,7 +2442,7 @@ def _same(a, b, depth=0):
     return a == b
 
 
-def _py2_recode(v, f, t, seen):
+def _py2_recode(v: Any, f: str, t: str, seen: dict[int, Any]) -> Any:
     # 2.1.39 versions.py's recode() on a raw value: the new value, or
     # None if nothing changed.
     if type(v) is bytes:
@@ -2422,7 +2466,7 @@ def _py2_recode(v, f, t, seen):
             if nv:
                 changed = True
                 v[i] = nv
-        result = changed and v or None
+        result: Any = changed and v or None
     elif type(v) is tuple:
         items = []
         for x in v:
@@ -2444,7 +2488,7 @@ def _py2_recode(v, f, t, seen):
     return result
 
 
-def _ascii_name(raw):
+def _ascii_name(raw: Any) -> str | None:
     if type(raw) is bytes:
         return raw.decode('ascii', 'surrogateescape')
     if type(raw) is str:
@@ -2452,7 +2496,8 @@ def _ascii_name(raw):
     return None
 
 
-def loads_config(data, marshalled=False, forms=None):
+def loads_config(data: Buffer, marshalled: bool = False,
+                 forms: ConfigForms | None = None) -> dict[str, Any]:
     """As load_config(), from the bytes data."""
     raw = loads_marshal(data) if marshalled else loads_pickle(data)
     if type(raw) is not dict:
@@ -2478,7 +2523,7 @@ def loads_config(data, marshalled=False, forms=None):
             and language in _OLD_CHARSETS):
         from Mailman import Utils
         if Utils.GetCharSet(language) == 'utf-8':
-            seen = {}
+            seen: dict[int, Any] = {}
             for name in raw:
                 nv = _py2_recode(raw[name], _OLD_CHARSETS[language],
                                  'utf-8', seen)
@@ -2491,7 +2536,7 @@ def loads_config(data, marshalled=False, forms=None):
     if forms is not None:
         forms.attributes.clear()
         forms.items.clear()
-    memo = {}
+    memo: dict[tuple[int, _StrRule], tuple[Any, bool]] = {}
     config = {}
     for text, name in names.items():
         rawvalue = raw[name]
@@ -2516,7 +2561,8 @@ def loads_config(data, marshalled=False, forms=None):
     return config
 
 
-def load_config(fp, marshalled=False, forms=None):
+def load_config(fp: IO[bytes], marshalled: bool = False,
+                forms: ConfigForms | None = None) -> dict[str, Any]:
     """Read a list's config.pck (or, with marshalled true, its config.db)
     from the binary file fp and return its attributes as a dict.
 
@@ -2531,7 +2577,8 @@ def load_config(fp, marshalled=False, forms=None):
     return loads_config(fp.read(), marshalled, forms)
 
 
-def dumps_config(config, forms=None):
+def dumps_config(config: Mapping[str, Any], forms: ConfigForms | None = None
+                 ) -> bytes:
     """Return the attributes of a list as the bytes of a config.pck
     (protocol 1) that 2.1.39 on Python 2.7 loads as it stores them.
 
@@ -2546,9 +2593,9 @@ def dumps_config(config, forms=None):
         from Mailman import mm_cfg
         language = mm_cfg.DEFAULT_SERVER_LANGUAGE
     ctx = _Context(language, config)
-    raw = {}
-    memo = {}
-    read = {}
+    raw: dict[bytes, Any] = {}
+    memo: dict[tuple[int, _StrRule], Any] = {}
+    read: dict[int, Any] = {}
     for name, value in config.items():
         if type(name) is not str or not name.isascii():
             raise TypeError('attribute name %s is not an ASCII str'
@@ -2585,10 +2632,11 @@ def dumps_config(config, forms=None):
     return dumps_pickle(raw, 1)
 
 
-_NOTHING = object()
+_NOTHING: Any = object()
 
 
-def dump_config(config, fp, forms=None):
+def dump_config(config: Mapping[str, Any], fp: IO[bytes],
+                forms: ConfigForms | None = None) -> None:
     fp.write(dumps_config(config, forms))
 
 
@@ -2626,14 +2674,15 @@ class PendingForms:
     writes a record that is still the same object as it was read.
     """
 
-    def __init__(self):
-        self.records = {}       # cookie -> (record, raw record)
+    def __init__(self) -> None:
+        # cookie -> (record, raw record)
+        self.records: dict[str, tuple[tuple[Any, ...], Any]] = {}
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return '<PendingForms of %d records>' % len(self.records)
 
 
-def _pending_str(raw, where):
+def _pending_str(raw: Any, where: str) -> str:
     if type(raw) is bytes:
         return raw.decode('ascii', 'surrogateescape')
     if type(raw) is str:
@@ -2642,7 +2691,7 @@ def _pending_str(raw, where):
                            % (_short(raw), where))
 
 
-def _userdesc_from_raw(inst, where):
+def _userdesc_from_raw(inst: Instance, where: str) -> UserDesc:
     from Mailman.UserDesc import UserDesc
     state = inst.state
     if type(state) is not dict:
@@ -2664,7 +2713,7 @@ def _userdesc_from_raw(inst, where):
     return ud
 
 
-def _record_from_raw(raw):
+def _record_from_raw(raw: Any) -> tuple[Any, ...]:
     # Errors never name the cookie: it confirms the request.
     if type(raw) is not tuple:
         raise CorruptDataError('a pending record is not a tuple: %s'
@@ -2674,7 +2723,7 @@ def _record_from_raw(raw):
         kind = _pending_str(raw[0], 'kind')
         if kind not in ('S', 'U', 'C', 'H', 'E', 'P'):
             kind = _short(kind)
-    out = []
+    out: list[Any] = []
     for i, x in enumerate(raw):
         t = type(x)
         where = 'pending record %s[%d]' % (kind, i)
@@ -2691,7 +2740,8 @@ def _record_from_raw(raw):
     return tuple(out)
 
 
-def loads_pending(data, forms=None):
+def loads_pending(data: Buffer, forms: PendingForms | None = None
+                  ) -> dict[str, Any]:
     """Return the pending database in data (a pending.pck).
 
     Byte strings become str with surrogate escapes, a UserDesc a
@@ -2703,7 +2753,7 @@ def loads_pending(data, forms=None):
     if type(raw) is not dict:
         raise CorruptDataError('pending database %s is not a dict'
                                % _short(raw))
-    db = {}
+    db: dict[str, Any] = {}
     for key, value in raw.items():
         if type(key) not in (bytes, str):
             raise CorruptDataError('pending database with the key %s'
@@ -2738,18 +2788,20 @@ def loads_pending(data, forms=None):
     return db
 
 
-def load_pending(fp, forms=None):
+def load_pending(fp: IO[bytes], forms: PendingForms | None = None
+                 ) -> dict[str, Any]:
     return loads_pending(fp.read(), forms)
 
 
-def _eviction_fault(key, when, key_types):
+def _eviction_fault(key: Any, when: Any, key_types: tuple[type, ...]
+                    ) -> str:
     # Without the cookie.
     if type(key) not in key_types:
         return 'with the key %s' % _short(key)
     return 'with the time %s' % _short(when)
 
 
-def _pending_ascii(s, where, secret=False):
+def _pending_ascii(s: str, where: str, secret: bool = False) -> bytes:
     try:
         return s.encode('ascii', 'surrogateescape')
     except UnicodeEncodeError:
@@ -2762,7 +2814,7 @@ def _pending_ascii(s, where, secret=False):
             from None
 
 
-def _fullname_to_raw(s, where):
+def _fullname_to_raw(s: str, where: str) -> str | bytes:
     # unicode, or the bytes surrogate escapes stand for.
     escapes = _ESCAPE.search(s) is not None
     others = _OTHER_SURROGATE.search(s) is not None
@@ -2777,7 +2829,7 @@ def _fullname_to_raw(s, where):
                      'decode' % (where, _short(s)))
 
 
-def _userdesc_to_raw(ud, where):
+def _userdesc_to_raw(ud: UserDesc, where: str) -> Instance:
     state = {}
     for name, value in vars(ud).items():
         at = '%s.%s' % (where, name)
@@ -2799,13 +2851,13 @@ def _userdesc_to_raw(ud, where):
     return Instance(_USERDESC[0], _USERDESC[1], state)
 
 
-def _record_to_raw(record):
+def _record_to_raw(record: tuple[Any, ...]) -> tuple[Any, ...]:
     from Mailman.Message import Message
     from Mailman.UserDesc import UserDesc
     if type(record) is not tuple:
         raise TypeError('cannot store a %s as a pending record'
                         % type(record).__name__)
-    out = []
+    out: list[Any] = []
     for i, x in enumerate(record):
         t = type(x)
         at = 'pending record %s[%d]' % (record[0], i)
@@ -2825,7 +2877,8 @@ def _record_to_raw(record):
     return tuple(out)
 
 
-def dumps_pending(db, forms=None):
+def dumps_pending(db: dict[str, Any], forms: PendingForms | None = None
+                  ) -> bytes:
     """Return the pending database db (as loads_pending() gives it)
     pickled at protocol 0.
 
@@ -2836,7 +2889,7 @@ def dumps_pending(db, forms=None):
     if type(db) is not dict:
         raise TypeError('cannot store a %s as a pending database'
                         % type(db).__name__)
-    raw = {}
+    raw: dict[bytes, Any] = {}
     for cookie, value in db.items():
         if type(cookie) is not str:
             raise TypeError('cannot store the key %s in a pending database'
@@ -2868,11 +2921,12 @@ def dumps_pending(db, forms=None):
     return dumps_pickle(raw, 0)
 
 
-def dump_pending(db, fp, forms=None):
+def dump_pending(db: dict[str, Any], fp: IO[bytes],
+                 forms: PendingForms | None = None) -> None:
     fp.write(dumps_pending(db, forms))
 
 
-def load_pending_subscriptions(fp):
+def load_pending_subscriptions(fp: IO[bytes]) -> dict[int | str, Any]:
     """Read Mailman 2.0's pending_subscriptions.db from the binary file
     fp: a dict of int cookie to (address, password, digest, time) and
     'lastculltime' to an int, strings as str.
@@ -2881,7 +2935,7 @@ def load_pending_subscriptions(fp):
     if type(raw) is not dict:
         raise CorruptDataError('pending subscriptions %s are not a dict'
                                % _short(raw))
-    db = {}
+    db: dict[int | str, Any] = {}
     for key, value in raw.items():
         if type(key) in (bytes, str) and _pending_str(key, 'key') \
                 == 'lastculltime':
@@ -2935,10 +2989,10 @@ _RAW_BYTES = re.compile('([\udc80-\udcff]+)')
 class _Charset:
     # A charset name, or a function giving one, called lazily; UTF-8
     # when there is none or no codec for it.
-    def __init__(self, charset):
+    def __init__(self, charset: str | Callable[[], str | None] | None) -> None:
         self.charset = charset
 
-    def get(self):
+    def get(self) -> str:
         charset = self.charset
         if callable(charset):
             try:
@@ -2953,7 +3007,7 @@ class _Charset:
         return charset
 
 
-def _mixed_text_bytes(value, charset):
+def _mixed_text_bytes(value: str, charset: _Charset) -> bytes:
     # Text mixing surrogate escapes with other non-ASCII characters
     # (Python 2 had a byte string there): raw bytes as they are, the
     # rest in charset, falling back to UTF-8.
@@ -2973,7 +3027,7 @@ def _mixed_text_bytes(value, charset):
     return b''.join(out)
 
 
-def _queue_text_to_raw(value, charset):
+def _queue_text_to_raw(value: str, charset: _Charset) -> bytes | str:
     # Never fails.
     try:
         return value.encode('ascii', 'surrogateescape')
@@ -2984,7 +3038,8 @@ def _queue_text_to_raw(value, charset):
     return str(value)
 
 
-def _queue_to_raw(value, memo, depth, where, charset):
+def _queue_to_raw(value: Any, memo: dict[int, Any], depth: int, where: str,
+                  charset: _Charset) -> Any:
     # Shared values are converted once, by id (value keeps them alive).
     from email.header import Header
     t = type(value)
@@ -3004,7 +3059,8 @@ def _queue_to_raw(value, memo, depth, where, charset):
                          % (where, _QUEUE_DEPTH))
     depth += 1
     if t is list:
-        raw = [_queue_to_raw(x, memo, depth, where, charset) for x in value]
+        raw: Any = [_queue_to_raw(x, memo, depth, where, charset)
+                    for x in value]
     elif t is tuple:
         raw = tuple([_queue_to_raw(x, memo, depth, where, charset)
                      for x in value])
@@ -3025,7 +3081,9 @@ def _queue_to_raw(value, memo, depth, where, charset):
     return raw
 
 
-def queue_metadata_to_raw(data, charset=None):
+def queue_metadata_to_raw(data: dict[str, Any],
+                          charset: str | Callable[[], str | None] | None = None
+                          ) -> dict[Any, Any]:
     """Return the raw form of the metadata dict data, as 2.1.39 stores it.
 
     A str is written as bytes if ASCII plus surrogate escapes, as
@@ -3040,11 +3098,13 @@ def queue_metadata_to_raw(data, charset=None):
     return _queue_to_raw(data, {}, 0, 'metadata', _Charset(charset))
 
 
-def dumps_queue_metadata(data, protocol=0, charset=None):
+def dumps_queue_metadata(data: dict[str, Any], protocol: int = 0,
+                         charset: str | Callable[[], str | None] | None = None
+                         ) -> bytes:
     return dumps_pickle(queue_metadata_to_raw(data, charset), protocol)
 
 
-def _queue_from_raw(raw, memo, depth):
+def _queue_from_raw(raw: Any, memo: dict[int, Any], depth: int) -> Any:
     t = type(raw)
     if t is bytes:
         if id(raw) not in memo:
@@ -3065,7 +3125,7 @@ def _queue_from_raw(raw, memo, depth):
                                % _QUEUE_DEPTH)
     depth += 1
     if t is list:
-        value = [_queue_from_raw(x, memo, depth) for x in raw]
+        value: Any = [_queue_from_raw(x, memo, depth) for x in raw]
     elif t is tuple:
         value = tuple([_queue_from_raw(x, memo, depth) for x in raw])
     elif t is dict:
@@ -3079,7 +3139,7 @@ def _queue_from_raw(raw, memo, depth):
     return value
 
 
-def queue_metadata_from_raw(raw):
+def queue_metadata_from_raw(raw: Any) -> dict[str, Any]:
     """Return the metadata dict for its raw form (from a queue entry or a
     pre-2.1.5 .db file): byte strings as str with surrogate escapes, a
     Python 2 Header as its text.  Raises CorruptDataError.
@@ -3094,7 +3154,8 @@ def queue_metadata_from_raw(raw):
                                'stack') from e
 
 
-def dumps_queue_message(msg):
+def dumps_queue_message(msg: bytes | str | email.message.Message
+                        ) -> bytes:
     """Return the message of a queue entry, a message or its text, pickled
     as its text (a Python 2 str) at protocol 0.
 
@@ -3113,7 +3174,7 @@ def dumps_queue_message(msg):
     return dumps_pickle(text, 0)
 
 
-def load_queue_entry(fp):
+def load_queue_entry(fp: IO[bytes]) -> tuple[Message, dict[str, Any]]:
     """Read a queue entry from the binary file fp: return (msg, data).
 
     fp is left after the second pickle.  Raises CorruptDataError, also
@@ -3126,7 +3187,9 @@ def load_queue_entry(fp):
     return message_from_raw(rawmsg), data
 
 
-def dump_bounce_event(event, fp):
+def dump_bounce_event(event: tuple[str, str, tuple[int, ...],
+                                   email.message.Message],
+                      fp: IO[bytes]) -> None:
     """Append event, (listname, address, (year, month, day), msg), to the
     binary file fp."""
     listname, addr, day, msg = event
@@ -3137,7 +3200,9 @@ def dump_bounce_event(event, fp):
     fp.write(dumps_pickle(raw, 1))
 
 
-def bounce_event_from_raw(raw):
+def bounce_event_from_raw(raw: Any
+                          ) -> tuple[str, str, tuple[int, int, int],
+                                     Message]:
     """Return (listname, address, (year, month, day), msg) for the raw
     form of a bounce event.  Raises CorruptDataError."""
     if type(raw) is not tuple or len(raw) != 4:
@@ -3178,7 +3243,7 @@ _UNSUBSCRIPTION = 3
 class _BytesRule(_StrRule):
     # As _AsciiRule, but other characters go in the list's charset or
     # UTF-8 instead of being refused.
-    def encode(self, s, ctx):
+    def encode(self, s: str, ctx: _Context) -> bytes:
         try:
             return s.encode(ctx.charset, 'surrogateescape')
         except UnicodeEncodeError:
@@ -3193,7 +3258,7 @@ class _BytesRule(_StrRule):
 
 
 _BYTES = _BytesRule('BYTES', ascii=True)
-_MSGDATA = object()
+_MSGDATA: Any = object()
 # The metadata keys whose strings are text in the list's charset.
 _MSGDATA_TEXT = frozenset(['rejection_notice', 'topichits'])
 
@@ -3201,7 +3266,7 @@ _MSGDATA_TEXT = frozenset(['rejection_notice', 'topichits'])
 class _Field:
     __slots__ = ('rule', 'name')
 
-    def __init__(self, rule, name):
+    def __init__(self, rule: _StrRule, name: str) -> None:
         self.rule = rule
         self.name = name
 
@@ -3217,13 +3282,13 @@ class _SubjectRule(_StrRule):
     # In the language's own charset (US-ASCII for English, not
     # ISO-8859-1), so raw header bytes stay surrogate escapes, which
     # the pages write out as Python 2 did.
-    def decode(self, raw, ctx):
+    def decode(self, raw: Any, ctx: _Context) -> str:
         if type(raw) is str:
             return raw
         return raw.decode(ctx.subject_charset or ctx.charset,
                           'surrogateescape')
 
-    def encode(self, s, ctx):
+    def encode(self, s: str, ctx: _Context) -> bytes:
         if ctx.subject_charset:
             try:
                 return s.encode(ctx.subject_charset, 'surrogateescape')
@@ -3251,14 +3316,14 @@ class RequestForms:
     writes an entry as read while it still reads as the value written.
     """
 
-    def __init__(self):
-        self.entries = {}
+    def __init__(self) -> None:
+        self.entries: dict[int | str, Any] = {}
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return '<RequestForms of %d entries>' % len(self.entries)
 
 
-def _info_rules(op, info):
+def _info_rules(op: int, info: Any) -> Any:
     if type(info) is not tuple:
         return _BYTES
     if op == _HELDMSG and len(info) in (5, 6):
@@ -3268,7 +3333,7 @@ def _info_rules(op, info):
     return _BYTES
 
 
-def _entry_rules(entry):
+def _entry_rules(entry: Any) -> Any:
     # For a raw entry or a decoded one (same shape), telling the layouts
     # apart as ListAdmin._UpdateRecords() does.
     if type(entry) is not tuple:
@@ -3286,14 +3351,14 @@ def _entry_rules(entry):
     return _BYTES
 
 
-def _py2_header_raw_text(raw):
+def _py2_header_raw_text(raw: Any) -> Any:
     if (isinstance(raw, Instance)
             and (raw.module, raw.name) in _HEADER_CLASSES):
         return _Py2Header.from_state(raw).encode()
     return raw
 
 
-def _decode_msgdata(raw, ctx):
+def _decode_msgdata(raw: Any, ctx: _Context) -> Any:
     if type(raw) is not dict:
         return _decode(raw, _BYTES, ctx, {}, 1)
     msgdata = {}
@@ -3310,7 +3375,7 @@ def _decode_msgdata(raw, ctx):
     return msgdata
 
 
-def _decode_entry(raw, rules, ctx):
+def _decode_entry(raw: Any, rules: Any, ctx: _Context) -> Any:
     # A fresh memo for each value: temporaries (Header texts) must not
     # be mistaken for others by their id.
     if rules is _MSGDATA:
@@ -3325,7 +3390,8 @@ def _decode_entry(raw, rules, ctx):
     return _decode(raw, rules, ctx, {}, 1)
 
 
-def _requests_context(language, data_version):
+def _requests_context(language: str, data_version: int | None
+                      ) -> _Context:
     # 2.1.39's update recodes the configuration of a Russian or Romanian
     # list but not its requests, so use the charset of data_version.
     ctx = _Context(language, {})
@@ -3339,8 +3405,10 @@ def _requests_context(language, data_version):
     return ctx
 
 
-def loads_requests(data, language, marshalled=False, forms=None,
-                   data_version=None):
+def loads_requests(data: Buffer, language: str, marshalled: bool = False,
+                   forms: RequestForms | None = None,
+                   data_version: int | None = None
+                   ) -> dict[int | str, Any]:
     """As load_requests(), from the bytes data."""
     raw = loads_marshal(data) if marshalled else loads_pickle(data)
     if type(raw) is not dict:
@@ -3355,6 +3423,7 @@ def loads_requests(data, language, marshalled=False, forms=None,
             pass
         elif type(key) in (bytes, str):
             key = _ascii_name(key)
+            assert key is not None
             if not key.isascii():
                 raise CorruptDataError('requests key %s is not ASCII'
                                        % _short(key))
@@ -3368,8 +3437,10 @@ def loads_requests(data, language, marshalled=False, forms=None,
     return db
 
 
-def load_requests(fp, language, marshalled=False, forms=None,
-                  data_version=None):
+def load_requests(fp: IO[bytes], language: str, marshalled: bool = False,
+                  forms: RequestForms | None = None,
+                  data_version: int | None = None
+                  ) -> dict[int | str, Any]:
     """Read a list's request.pck (or, with marshalled true, request.db)
     from the binary file fp and return its requests as a dict.
 
@@ -3383,7 +3454,7 @@ def load_requests(fp, language, marshalled=False, forms=None,
                           data_version)
 
 
-def _plain(value, depth=0):
+def _plain(value: Any, depth: int = 0) -> Any:
     # value with each email Header replaced by the text Python 2's str()
     # gave of it.
     t = type(value)
@@ -3406,7 +3477,7 @@ def _plain(value, depth=0):
     raise TypeError('cannot store a %s in the requests database' % t.__name__)
 
 
-def _encode_msgdata(msgdata, ctx, where):
+def _encode_msgdata(msgdata: Any, ctx: _Context, where: str) -> Any:
     if type(msgdata) is not dict:
         return _encode(_plain(msgdata), _BYTES, ctx, {}, 1, where)
     raw = {}
@@ -3432,7 +3503,8 @@ def _encode_msgdata(msgdata, ctx, where):
     return raw
 
 
-def _encode_entry(value, rules, ctx, where):
+def _encode_entry(value: Any, rules: Any, ctx: _Context, where: str
+                  ) -> Any:
     # A fresh memo for each value: _plain() makes temporary copies.
     if rules is _MSGDATA:
         return _encode_msgdata(value, ctx, where)
@@ -3447,8 +3519,10 @@ def _encode_entry(value, rules, ctx, where):
     return _encode(_plain(value), rules, ctx, {}, 1, where)
 
 
-def dumps_requests(db, language, forms=None, data_version=None,
-                   listname=None):
+def dumps_requests(db: dict[int | str, Any], language: str,
+                   forms: RequestForms | None = None,
+                   data_version: int | None = None,
+                   listname: str | None = None) -> bytes:
     """Return the requests database db (as load_requests() gives it) as
     the bytes of a request.pck (protocol 1).
 
@@ -3459,11 +3533,11 @@ def dumps_requests(db, language, forms=None, data_version=None,
     Raises TypeError and ValueError for what cannot be stored.
     """
     ctx = _requests_context(language, data_version)
-    raw = {}
-    read = {}
+    raw: dict[int | bytes, Any] = {}
+    read: dict[int, Any] = {}
     for key, entry in db.items():
         if type(key) is int:
-            rawkey = key
+            rawkey: int | bytes = key
         elif type(key) is str and key.isascii():
             rawkey = key.encode('ascii')
         else:
@@ -3493,8 +3567,10 @@ def dumps_requests(db, language, forms=None, data_version=None,
     return dumps_pickle(raw, 1)
 
 
-def dump_requests(db, fp, language, forms=None, data_version=None,
-                  listname=None):
+def dump_requests(db: dict[int | str, Any], fp: IO[bytes], language: str,
+                  forms: RequestForms | None = None,
+                  data_version: int | None = None,
+                  listname: str | None = None) -> None:
     fp.write(dumps_requests(db, language, forms, data_version, listname))
 
 
@@ -3534,7 +3610,8 @@ _ARTICLE = ('Mailman.Archiver.HyperArch', 'Article')
 # 2.1.39 nests no deeper than 2.
 _ARCHIVE_DEPTH = 100
 # The article index has plain string keys.
-_KEY_LENGTHS = {'date': 2, 'author': 3, 'subject': 3, 'thread': 2}
+_KEY_LENGTHS: dict[str | None, int] = {'date': 2, 'author': 3, 'subject': 3,
+                                       'thread': 2}
 # The indexes whose first key item 2.1.39 stores as unicode.
 _UNICODE_FIRST = frozenset(['author', 'subject'])
 
@@ -3551,7 +3628,7 @@ class ByteString(str):
     __slots__ = ()
 
 
-def _archive_codec(charset):
+def _archive_codec(charset: str) -> str:
     try:
         codecs.lookup(charset)
     except (LookupError, TypeError):
@@ -3559,7 +3636,8 @@ def _archive_codec(charset):
     return charset
 
 
-def _archive_text(raw, codec, where, memo, depth=0):
+def _archive_text(raw: Any, codec: str, where: str,
+                  memo: dict[int, tuple[Any, Any]], depth: int = 0) -> Any:
     # Shared parts are converted once, by id (memo keeps them alive), so
     # memory stays proportional to the raw value.
     t = type(raw)
@@ -3592,7 +3670,8 @@ def _archive_text(raw, codec, where, memo, depth=0):
     return value
 
 
-def _archive_raw(value, codec, where, memo, depth=0):
+def _archive_raw(value: Any, codec: str, where: str,
+                 memo: dict[int, tuple[Any, Any]], depth: int = 0) -> Any:
     t = type(value)
     if value is None or t in (bytes, bool, int, float):
         return value
@@ -3622,7 +3701,7 @@ def _archive_raw(value, codec, where, memo, depth=0):
     return raw
 
 
-def _unicode_text(value, where):
+def _unicode_text(value: Any, where: str) -> str:
     if type(value) is not str:
         raise TypeError('cannot store a %s as %s' % (type(value).__name__,
                                                      where))
@@ -3632,7 +3711,7 @@ def _unicode_text(value, where):
     return value
 
 
-def loads_pipermail_state(data):
+def loads_pipermail_state(data: Buffer) -> dict[str, Any]:
     """Return the archive state dict in data (a pipermail.pck), byte
     strings as ASCII with surrogate escapes.  Raises CorruptDataError.
     """
@@ -3640,7 +3719,7 @@ def loads_pipermail_state(data):
     if type(raw) is not dict:
         raise CorruptDataError('archive state %s is not a dict' % _short(raw))
     state = {}
-    memo = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     for key, value in raw.items():
         name = _ascii_name(key)
         if name is None or name in state:
@@ -3651,7 +3730,7 @@ def loads_pipermail_state(data):
     return state
 
 
-def dumps_pipermail_state(state):
+def dumps_pipermail_state(state: dict[str, Any]) -> bytes:
     """Return the archive state pickled for pipermail.pck (protocol 0),
     every str as a byte string by the ASCII rule.
     """
@@ -3659,7 +3738,7 @@ def dumps_pipermail_state(state):
         raise TypeError('cannot store a %s as the state of an archive'
                         % type(state).__name__)
     raw = {}
-    memo = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     for name, value in state.items():
         if type(name) is not str:
             raise TypeError('cannot store the name %s in the state of an '
@@ -3670,7 +3749,7 @@ def dumps_pipermail_state(state):
     return dumps_pickle(raw, 0)
 
 
-def loads_article(data, charset):
+def loads_article(data: Buffer, charset: str) -> dict[str, Any]:
     """Return the state of the article pickled in data (a value of an
     article index), byte strings as text in charset with surrogateescape,
     for HyperArch.Article.__setstate__().  Raises CorruptDataError.
@@ -3680,13 +3759,13 @@ def loads_article(data, charset):
             or type(raw.state) is not dict):
         raise CorruptDataError('not a pickled article: %s' % _short(raw))
     codec = _archive_codec(charset)
-    memo = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     return {name: _archive_text(value, codec, 'article attribute %s' % name,
                                 memo)
             for name, value in raw.state.items()}
 
 
-def dumps_article(state, charset):
+def dumps_article(state: dict[str, Any], charset: str) -> bytes:
     """Return the article with the given __getstate__() state pickled as
     an article index value (protocol 0): the values of 'decoded' as
     unicode, every other str as a byte string in charset.
@@ -3696,7 +3775,7 @@ def dumps_article(state, charset):
                         % type(state).__name__)
     codec = _archive_codec(charset)
     raw = {}
-    memo = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     for name, value in state.items():
         if type(name) is not str or not name.isascii():
             raise TypeError('cannot store the attribute %s of an article'
@@ -3719,14 +3798,15 @@ class ArchiveIndexForms:
     """The raw keys and values loads_archive_index() read, for
     dumps_archive_index() and archive_sort_key()."""
 
-    def __init__(self):
-        self.entries = {}       # key -> (raw key, raw value, value)
+    def __init__(self) -> None:
+        # key -> (raw key, raw value, value)
+        self.entries: dict[Any, tuple[Any, Any, Any]] = {}
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return '<ArchiveIndexForms of %d keys>' % len(self.entries)
 
 
-def _index_key_fault(raw, index):
+def _index_key_fault(raw: Any, index: str | None) -> str | None:
     if index == 'article':
         return None if type(raw) in (bytes, str) else 'is not a string'
     length = _KEY_LENGTHS.get(index)
@@ -3738,7 +3818,9 @@ def _index_key_fault(raw, index):
     return None
 
 
-def loads_archive_index(data, charset, index=None, forms=None):
+def loads_archive_index(data: Buffer, charset: str, index: str | None = None,
+                        forms: ArchiveIndexForms | None = None
+                        ) -> dict[Any, Any]:
     """Return the dict in data, a database/<volume>-<index> file.
 
     index is one of ARCHIVE_INDEXES, or None for any marshalled dict.
@@ -3751,8 +3833,8 @@ def loads_archive_index(data, charset, index=None, forms=None):
                                % _short(raw))
     codec = _archive_codec(charset)
     where = 'archive index %s' % (index or '')
-    out = {}
-    memo = {}
+    out: dict[Any, Any] = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     for k, v in raw.items():
         fault = _index_key_fault(k, index)
         if fault is not None:
@@ -3778,7 +3860,7 @@ def loads_archive_index(data, charset, index=None, forms=None):
     return out
 
 
-def _index_key_to_raw(key, codec, index):
+def _index_key_to_raw(key: Any, codec: str, index: str | None) -> Any:
     where = 'a key of the archive index %s' % (index or '')
     fault = None
     if index == 'article':
@@ -3795,7 +3877,7 @@ def _index_key_to_raw(key, codec, index):
     return _archive_raw(key, codec, where, {})
 
 
-def _py2_order(raw):
+def _py2_order(raw: Any) -> Any:
     # Latin-1 keeps the byte order and equals unicode where ASCII.
     t = type(raw)
     if t is bytes:
@@ -3805,7 +3887,8 @@ def _py2_order(raw):
     return raw
 
 
-def archive_sort_key(key, charset, index=None, forms=None):
+def archive_sort_key(key: Any, charset: str, index: str | None = None,
+                     forms: ArchiveIndexForms | None = None) -> Any:
     """Return a sort key ordering index keys as Python 2 sorted their raw
     form; where Python 2 could not compare (8-bit bytes vs unicode),
     bytes sort as Latin-1.
@@ -3816,7 +3899,9 @@ def archive_sort_key(key, charset, index=None, forms=None):
     return _py2_order(_index_key_to_raw(key, _archive_codec(charset), index))
 
 
-def dumps_archive_index(data, charset, index=None, forms=None):
+def dumps_archive_index(data: dict[Any, Any], charset: str,
+                        index: str | None = None,
+                        forms: ArchiveIndexForms | None = None) -> bytes:
     """Return the index data marshalled as DumbBTree stores it.
 
     Keys (and unchanged values) that forms recorded are written as read;
@@ -3857,13 +3942,13 @@ __all__ += ['ascii_name', 'load_objects', 'py2repr', 'py2str',
             'stored_values']
 
 
-def load_objects(fp, marshal=False):
+def load_objects(fp: IO[bytes], marshal: bool = False) -> Iterable[Any]:
     """Return the raw objects stored in the binary file fp: one (or none)
     for marshal, a queue entry's message and metadata, or a stream of
     pickles.  Raises CorruptDataError.
     """
     if marshal:
-        data = fp.read()
+        data: Any = fp.read()
         if not data:
             return []
         return [loads_marshal(data)]
@@ -3878,7 +3963,7 @@ def load_objects(fp, marshal=False):
     return load_pickles(fp)
 
 
-def py2str(obj):
+def py2str(obj: Any) -> str:
     """What str() of obj, a value in the raw form, gave in Python 2."""
     if isinstance(obj, bytes):
         return obj.decode('ascii', 'surrogateescape')
@@ -3892,7 +3977,7 @@ def py2str(obj):
     return py2repr(obj)
 
 
-def py2repr(obj):
+def py2repr(obj: Any) -> str:
     """What repr() of obj, a value in the raw form, gave in Python 2,
     with dict items sorted as pprint does."""
     if isinstance(obj, bytes):
@@ -3921,7 +4006,7 @@ def py2repr(obj):
     return str(obj)
 
 
-def py2_sortkey(item):
+def py2_sortkey(item: tuple[Any, Any]) -> tuple[int, Any]:
     """Sort key of a dict item for py2repr(): None, numbers, others."""
     key = item[0]
     if key is None:
@@ -3935,12 +4020,12 @@ def py2_sortkey(item):
     return (3, py2repr(key))
 
 
-def _instance_repr(inst):
+def _instance_repr(inst: Instance) -> str:
     # The __repr__() of the classes that have one, else what Python 2
     # showed for a classic instance (without its address).
     state = inst.state if isinstance(inst.state, dict) else {}
 
-    def get(name):
+    def get(name: str) -> str:
         return py2str(state.get(name, 'n/a'))
     if (inst.module, inst.name) == ('Mailman.Bouncer', '_BounceInfo'):
         return """\
@@ -3973,7 +4058,7 @@ def _instance_repr(inst):
         return '<%s.%s instance>' % (inst.module, inst.name)
 
 
-def stored_values(mlist):
+def stored_values(mlist: MailList) -> dict[str, Any]:
     """Return the attributes of mlist as its config.pck stores them, in
     the raw form (with Python 2's types), as a dict keyed by name."""
     config = {}
@@ -3985,7 +4070,7 @@ def stored_values(mlist):
     return dict([(k.decode('ascii'), v) for k, v in raw.items()])
 
 
-def ascii_name(mlist, addr, name):
+def ascii_name(mlist: MailList, addr: str, name: str) -> str:
     """Return the real name of member addr as Python 2 printed the stored
     value in ASCII: '?' per non-ASCII byte or character."""
     from Mailman import Utils

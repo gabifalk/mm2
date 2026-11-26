@@ -60,6 +60,8 @@ from __future__ import print_function
 # requiring file locking.  See the __main__ section at the bottom of the file
 # for unit testing.
 
+from __future__ import annotations
+
 import os
 import socket
 import time
@@ -67,6 +69,10 @@ import errno
 import random
 import traceback
 from stat import ST_NLINK, ST_MTIME
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from _typeshed import SupportsWrite
 
 # Units are floating-point seconds.
 DEFAULT_LOCK_LIFETIME  = 15
@@ -77,9 +83,9 @@ CLOCK_SLOP = 10
 
 # Figure out what logfile to use.  This is different depending on whether
 # we're running in a Mailman context or not.
-_logfile = None
+_logfile: SupportsWrite[str] | None = None
 
-def _get_logfile():
+def _get_logfile() -> SupportsWrite[str]:
     global _logfile
     if _logfile is None:
         try:
@@ -92,11 +98,11 @@ def _get_logfile():
             path = os.path.join(dir, 'LockFile.log')
             # open in line-buffered mode
             class SimpleUserFile:
-                def __init__(self, path):
+                def __init__(self, path: str) -> None:
                     self.__fp = open(path, 'a', 1, encoding='utf-8',
                                      errors='backslashreplace')
                     self.__prefix = '(%d) ' % os.getpid()
-                def write(self, msg):
+                def write(self, msg: str) -> None:
                     now = '%.3f' % time.time()
                     self.__fp.write(self.__prefix + now + ' ' + msg)
             _logfile = SimpleUserFile(path)
@@ -169,9 +175,9 @@ class LockFile:
     # worry about that, do we? <1 wink>.
     COUNTER = 0
 
-    def __init__(self, lockfile,
-                 lifetime=DEFAULT_LOCK_LIFETIME,
-                 withlogging=False):
+    def __init__(self, lockfile: str,
+                 lifetime: float = DEFAULT_LOCK_LIFETIME,
+                 withlogging: bool = False) -> None:
         """Create the resource lock using lockfile as the global lock file.
 
         Each process laying claim to this resource lock will create their own
@@ -193,13 +199,13 @@ class LockFile:
         # For transferring ownership across a fork.
         self.__owned = True
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return '<LockFile %s: %s [%s: %ssec] pid=%s>' % (
             id(self), self.__lockfile,
             self.locked() and 'locked' or 'unlocked',
             self.__lifetime, os.getpid())
 
-    def set_lifetime(self, lifetime):
+    def set_lifetime(self, lifetime: float) -> None:
         """Set a new lock lifetime.
 
         This takes affect the next time the file is locked, but does not
@@ -207,11 +213,12 @@ class LockFile:
         """
         self.__lifetime = lifetime
 
-    def get_lifetime(self):
+    def get_lifetime(self) -> float:
         """Return the lock's lifetime."""
         return self.__lifetime
 
-    def refresh(self, newlifetime=None, unconditionally=False):
+    def refresh(self, newlifetime: float | None = None,
+                unconditionally: int = False) -> None:
         """Refreshes the lifetime of a locked file.
 
         Use this if you realize that you need to keep a resource locked longer
@@ -225,7 +232,7 @@ class LockFile:
         if not self.locked() and not unconditionally:
             raise NotLockedError('%s: %s' % (repr(self), self.__read()))
 
-    def lock(self, timeout=0):
+    def lock(self, timeout: float = 0) -> None:
         """Acquire the lock.
 
         This blocks until the lock is acquired unless optional timeout is
@@ -308,7 +315,7 @@ class LockFile:
                 self.__writelog('waiting for claim')
             self.__sleep()
 
-    def unlock(self, unconditionally=False):
+    def unlock(self, unconditionally: int = False) -> None:
         """Unlock the lock.
 
         If we don't already own the lock (either because of unbalanced unlock
@@ -331,7 +338,7 @@ class LockFile:
             if e.errno != errno.ENOENT: raise
         self.__writelog('unlocked')
 
-    def locked(self):
+    def locked(self) -> bool:
         """Return true if we own the lock, false if we do not.
 
         Checking the status of the lock resets the lock's lifetime, which
@@ -352,10 +359,10 @@ class LockFile:
             return False
         return self.__read() == self.__tmpfname
 
-    def finalize(self):
+    def finalize(self) -> None:
         self.unlock(unconditionally=True)
 
-    def __del__(self):
+    def __del__(self) -> None:
         if self.__owned:
             self.finalize()
 
@@ -366,7 +373,7 @@ class LockFile:
     # has transferred possession to the child.  _disown() is used to set the
     # __owned flag to false, and it is a disgusting wart necessary to make
     # forced lock acquisition work in mailmanctl. :(
-    def _transfer_to(self, pid):
+    def _transfer_to(self, pid: int) -> None:
         # First touch it so it won't get broken while we're fiddling about.
         self.__touch()
         # Find out current claim's temp filename
@@ -384,13 +391,13 @@ class LockFile:
         # in our __del__()
         self.__owned = False
         # Unlink the old winner, completing the transfer
-        os.unlink(winner)
+        os.unlink(winner)  # type: ignore[arg-type]
         # And do some sanity checks
         assert self.__linkcount() == 2
         assert self.locked()
         self.__writelog('transferred the lock')
 
-    def _take_possession(self):
+    def _take_possession(self) -> None:
         self.__tmpfname = tmpfname = '%s.%s.%d' % (
             self.__lockfile, socket.gethostname(), os.getpid())
         # Wait until the linkcount is 2, indicating the parent has completed
@@ -399,14 +406,14 @@ class LockFile:
             time.sleep(0.25)
         self.__writelog('took possession of the lock')
 
-    def _disown(self):
+    def _disown(self) -> None:
         self.__owned = False
 
     #
     # Private interface
     #
 
-    def __writelog(self, msg, important=0):
+    def __writelog(self, msg: str, important: int = 0) -> None:
         if self.__withlogging or important:
             logf = _get_logfile()
             logf.write('%s %s\n' % (self.__logprefix, msg))
@@ -418,7 +425,7 @@ class LockFile:
             if lines[-1]:
                 logf.write(lines[-1])
 
-    def __write(self):
+    def __write(self) -> None:
         # Make sure it's group writable
         oldmask = os.umask(0o02)
         try:
@@ -427,7 +434,7 @@ class LockFile:
         finally:
             os.umask(oldmask)
 
-    def __read(self):
+    def __read(self) -> str | None:
         try:
             with open(self.__lockfile, 'rb') as fp:
                 return os.fsdecode(fp.read())
@@ -435,7 +442,7 @@ class LockFile:
             if e.errno != errno.ENOENT: raise
             return None
 
-    def __touch(self, filename=None):
+    def __touch(self, filename: str | None = None) -> None:
         t = time.time() + self.__lifetime
         try:
             # TBD: We probably don't need to modify atime, but this is easier.
@@ -443,21 +450,21 @@ class LockFile:
         except OSError as e:
             if e.errno != errno.ENOENT: raise
 
-    def __releasetime(self):
+    def __releasetime(self) -> float:
         try:
             return os.stat(self.__lockfile)[ST_MTIME]
         except OSError as e:
             if e.errno != errno.ENOENT: raise
             return -1
 
-    def __linkcount(self):
+    def __linkcount(self) -> int:
         try:
             return os.stat(self.__lockfile)[ST_NLINK]
         except OSError as e:
             if e.errno != errno.ENOENT: raise
             return -1
 
-    def __break(self):
+    def __break(self) -> None:
         # First, touch the global lock file.  This reduces but does not
         # eliminate the chance for a race condition during breaking.  Two
         # processes could both pass the test for lock expiry in lock() before
@@ -491,14 +498,14 @@ class LockFile:
         except OSError as e:
             if e.errno != errno.ENOENT: raise
 
-    def __sleep(self):
+    def __sleep(self) -> None:
         interval = random.random() * 2.0 + 0.01
         time.sleep(interval)
 
 
 
 # Unit test framework
-def _dochild():
+def _dochild() -> None:
     prefix = '[%d]' % os.getpid()
     # Create somewhere between 1 and 1000 locks
     lockfile = LockFile('/tmp/LockTest', withlogging=True, lifetime=120)
@@ -509,9 +516,9 @@ def _dochild():
     hitwait = 20 * random.random()
     print(prefix, 'workinterval:', workinterval)
     islocked = False
-    t0 = 0
-    t1 = 0
-    t2 = 0
+    t0: float = 0
+    t1: float = 0
+    t2: float = 0
     try:
         try:
             t0 = time.time()
@@ -538,7 +545,8 @@ def _dochild():
     time.sleep(hitwait)
 
 
-def _seed():
+def _seed() -> None:
+    d: bytes | str
     try:
         fp = open('/dev/random', 'rb')
         d = fp.read(40)
@@ -552,7 +560,7 @@ def _seed():
     random.seed(d)
 
 
-def _onetest():
+def _onetest() -> None:
     loopcount = random.randint(1, 100)
     for i in range(loopcount):
         print('Loop %d of %d' % (i+1, loopcount))
@@ -570,7 +578,7 @@ def _onetest():
             os._exit(0)
 
 
-def _reap(kids):
+def _reap(kids: dict[int, int]) -> None:
     if not kids:
         return
     pid, status = os.waitpid(-1, os.WNOHANG)
@@ -578,8 +586,8 @@ def _reap(kids):
         del kids[pid]
 
 
-def _test(numtests):
-    kids = {}
+def _test(numtests: int) -> None:
+    kids: dict[int, int] = {}
     for i in range(numtests):
         pid = os.fork()
         if pid:

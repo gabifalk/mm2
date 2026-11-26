@@ -23,8 +23,11 @@ Responses are text (other bytes kept as surrogate escapes); article
 lines are bytes.
 """
 
+from __future__ import annotations
+
 import re
 import socket
+from typing import IO, Any
 
 NNTP_PORT = 119
 
@@ -43,7 +46,7 @@ _whitespace_re = re.compile('[ \t\n\r\x0b\x0c]+')
 
 class NNTPError(Exception):
     """Base class for all the errors of this module."""
-    def __init__(self, *args):
+    def __init__(self, *args: Any) -> None:
         Exception.__init__(self, *args)
         try:
             self.response = args[0]
@@ -69,17 +72,17 @@ error_temp = NNTPTemporaryError
 
 
 
-def _text(data):
+def _text(data: bytes) -> str:
     return data.decode('ascii', 'surrogateescape')
 
 
-def _wire(text):
+def _wire(text: str) -> bytes:
     # Values Mailman stores keep their bytes as surrogate escapes; any
     # other character that is not ASCII goes out in UTF-8.
     return text.encode('utf-8', 'surrogateescape')
 
 
-def _split(text):
+def _split(text: str) -> list[str]:
     # Python 2's str.split() of a byte string
     text = text.strip(' \t\n\r\x0b\x0c')
     if not text:
@@ -89,8 +92,10 @@ def _split(text):
 
 
 class NNTP:
-    def __init__(self, host, port=NNTP_PORT, user=None, password=None,
-                 readermode=None, usenetrc=True):
+    def __init__(self, host: str, port: int = NNTP_PORT,
+                 user: str | None = None, password: str | None = None,
+                 readermode: int | None = None,
+                 usenetrc: bool = True) -> None:
         self.host = host
         self.port = port
         self.sock = socket.create_connection((host, port))
@@ -135,18 +140,18 @@ class NNTP:
                 except NNTPPermanentError:
                     pass
 
-    def getwelcome(self):
+    def getwelcome(self) -> str:
         return self.welcome
 
-    def putline(self, line):
+    def putline(self, line: bytes) -> None:
         """Send one line (bytes) to the server, with CRLF."""
         self.sock.sendall(line + CRLF)
 
-    def putcmd(self, line):
+    def putcmd(self, line: str) -> None:
         """Send one command (text) to the server."""
         self.putline(_wire(line))
 
-    def getline(self):
+    def getline(self) -> bytes:
         """Return one line (bytes) from the server, without its line end.
         Raise EOFError if the connection is closed."""
         line = self.file.readline(_MAXLINE + 1)
@@ -160,7 +165,7 @@ class NNTP:
             line = line[:-1]
         return line
 
-    def getresp(self):
+    def getresp(self) -> str:
         """Return a response (text), raising for the error codes."""
         resp = _text(self.getline())
         c = resp[:1]
@@ -173,7 +178,7 @@ class NNTP:
             raise NNTPProtocolError(resp)
         return resp
 
-    def getlongresp(self):
+    def getlongresp(self) -> tuple[str, list[bytes]]:
         """Return a response and the lines (bytes) that follow it."""
         resp = self.getresp()
         if resp[:3] not in LONGRESP:
@@ -188,20 +193,25 @@ class NNTP:
             lines.append(line)
         return resp, lines
 
-    def shortcmd(self, line):
+    def shortcmd(self, line: str) -> str:
         self.putcmd(line)
         return self.getresp()
 
-    def longcmd(self, line):
+    def longcmd(self, line: str) -> tuple[str, list[bytes]]:
         self.putcmd(line)
         return self.getlongresp()
 
-    def group(self, name):
+    # The numbers are text, as the server sent them; 0 where it did not.
+    def group(self, name: str
+              ) -> tuple[str, str | int, str | int, str | int, str]:
         """Select a group: (response, count, first, last, name), text."""
         resp = self.shortcmd('GROUP ' + name)
         if resp[:3] != '211':
             raise NNTPReplyError(resp)
         words = _split(resp)
+        count: str | int
+        first: str | int
+        last: str | int
         count = first = last = 0
         n = len(words)
         if n > 1:
@@ -214,11 +224,11 @@ class NNTP:
                         name = words[4].lower()
         return resp, count, first, last, name
 
-    def statparse(self, resp):
+    def statparse(self, resp: str) -> tuple[str, str | int, str]:
         if resp[:2] != '22':
             raise NNTPReplyError(resp)
         words = _split(resp)
-        nr = 0
+        nr: str | int = 0
         id = ''
         n = len(words)
         if n > 1:
@@ -227,20 +237,20 @@ class NNTP:
                 id = words[2]
         return resp, nr, id
 
-    def artcmd(self, line):
+    def artcmd(self, line: str) -> tuple[str, str | int, str, list[bytes]]:
         resp, lines = self.longcmd(line)
         resp, nr, id = self.statparse(resp)
         return resp, nr, id, lines
 
-    def head(self, id):
+    def head(self, id: str) -> tuple[str, str | int, str, list[bytes]]:
         """The header lines of an article: (response, number, id, lines)."""
         return self.artcmd('HEAD ' + id)
 
-    def body(self, id):
+    def body(self, id: str) -> tuple[str, str | int, str, list[bytes]]:
         """The body lines of an article: (response, number, id, lines)."""
         return self.artcmd('BODY ' + id)
 
-    def post(self, fp):
+    def post(self, fp: IO[bytes]) -> str:
         """Post the article read from the binary file fp."""
         resp = self.shortcmd('POST')
         if resp[0] != '3':
@@ -257,7 +267,7 @@ class NNTP:
         self.putline(b'.')
         return self.getresp()
 
-    def quit(self):
+    def quit(self) -> str:
         resp = self.shortcmd('QUIT')
         self.file.close()
         self.sock.close()

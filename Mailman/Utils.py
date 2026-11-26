@@ -25,6 +25,7 @@ the mailing lists, and whatever else doesn't belong elsewhere.
 """
 
 from __future__ import nested_scopes
+from __future__ import annotations
 
 import os
 import sys
@@ -45,7 +46,9 @@ import email.charset
 import email.header
 import email.iterators
 import email.utils
+from collections.abc import Callable, Iterable, Mapping
 from email.errors import HeaderParseError
+from typing import TYPE_CHECKING, Any, Literal, TextIO, TypeGuard, overload
 from string import whitespace, digits
 try:
     # Python 2.2
@@ -53,7 +56,7 @@ try:
 except ImportError:
     # Older Pythons
     _lower = 'abcdefghijklmnopqrstuvwxyz'
-    ascii_letters = _lower + _lower.upper()
+    ascii_letters = _lower + _lower.upper()  # type: ignore[misc]
 
 from Mailman import mm_cfg
 from Mailman import Errors
@@ -61,19 +64,23 @@ from Mailman import Site
 from Mailman.SafeDict import SafeDict
 from Mailman.Logging.Syslog import syslog
 
+if TYPE_CHECKING:
+    import email.message
+    from Mailman.MailList import MailList
 
-def _hashable(s):
+
+def _hashable(s: str | bytes) -> bytes:
     # Surrogate escapes hash as the bytes they stand for, as with Python 2.
     if isinstance(s, str):
         return s.encode('utf-8', 'surrogateescape')
     return s
 
 
-def md5_new(s=b''):
+def md5_new(s: str | bytes = b'') -> hashlib._Hash:
     return hashlib.md5(_hashable(s))
 
 
-def sha_new(s=b''):
+def sha_new(s: str | bytes = b'') -> hashlib._Hash:
     return hashlib.sha1(_hashable(s))
 
 
@@ -106,7 +113,7 @@ dre = re.compile(r'(\${2})|\$([_a-z]\w*)|\${([_a-z]\w*)}',
 
 
 
-def list_exists(listname):
+def list_exists(listname: str) -> bool:
     """Return true iff list `listname' exists."""
     # The existance of any of the following file proves the list exists
     # <wink>: config.pck, config.pck.last, config.db, config.db.last
@@ -135,19 +142,19 @@ def list_exists(listname):
     return False
 
 
-def list_names():
+def list_names() -> list[str]:
     """Return the names of all lists in default list directory."""
     # We don't currently support separate listings of virtual domains
     return Site.get_listnames()
 
 
 
-def _wrap_charset(charset=None):
+def _wrap_charset(charset: str | None = None) -> str | None:
     # Default to the current catalog's charset; None if unknown to Python
     if charset is None:
         from Mailman import i18n
         translation = i18n.get_translation()
-        charset = translation and translation.charset()
+        charset = translation and translation.charset()  # type: ignore[assignment]
     if charset:
         try:
             codecs.lookup(charset)
@@ -156,13 +163,13 @@ def _wrap_charset(charset=None):
     return charset
 
 
-def _width(text, charset):
+def _width(text: str, charset: str | None) -> int:
     if charset is None:
         return len(text)
     return len(encode_text(text, charset))
 
 
-def _char_at(text, offset, charset):
+def _char_at(text: str, offset: int, charset: str | None) -> int:
     # The index of the character of text that holds byte offset (which
     # is less than the width of text)
     if charset is None:
@@ -176,7 +183,8 @@ def _char_at(text, offset, charset):
 
 
 # a much more naive implementation than say, Emacs's fill-paragraph!
-def wrap(text, column=70, honor_leading_ws=True, charset=None):
+def wrap(text: str, column: int = 70, honor_leading_ws: bool = True,
+         charset: str | None = None) -> str:
     """Wrap and fill the text to the specified column.
 
     Wrapping is always in effect, although if it is not possible to wrap a
@@ -260,7 +268,7 @@ def wrap(text, column=70, honor_leading_ws=True, charset=None):
 
 
 
-def QuotePeriods(text):
+def QuotePeriods(text: str) -> str:
     JOINER = '\n .\n'
     SEP = '\n.\n'
     return JOINER.join(text.split(SEP))
@@ -269,7 +277,7 @@ def QuotePeriods(text):
 _ascii_lower_table = str.maketrans(
     'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 
-def lower_ascii(s):
+def lower_ascii(s: str) -> str:
     """Return s with only the ASCII letters lowercased.
 
     Use it for addresses and domains: member keys stored by Python 2 were
@@ -279,7 +287,7 @@ def lower_ascii(s):
 
 
 # This takes an email address, and returns a tuple containing (user,host)
-def ParseEmail(email):
+def ParseEmail(email: str) -> tuple[str, list[str] | None]:
     user = None
     domain = None
     email = lower_ascii(email)
@@ -292,7 +300,7 @@ def ParseEmail(email):
     return user, domain
 
 
-def LCDomain(addr):
+def LCDomain(addr: str) -> str:
     "returns the address with the domain part lowercased"
     atind = addr.find('@')
     if atind == -1: # no domain part
@@ -305,7 +313,7 @@ def LCDomain(addr):
 # Python 2 parsed, such as a display name with an unquoted comma or an
 # address followed by a comment.  Older releases have no strict argument and
 # are not strict.  This tests for the argument, not for a version.
-def _lenient(func):
+def _lenient(func: Callable[..., Any]) -> dict[str, bool]:
     if 'strict' in inspect.signature(func).parameters:
         return {'strict': False}
     return {}
@@ -313,12 +321,12 @@ def _lenient(func):
 _getaddresses_lenient = _lenient(email.utils.getaddresses)
 _parseaddr_lenient = _lenient(email.utils.parseaddr)
 
-def getaddresses(fieldvalues):
+def getaddresses(fieldvalues: Iterable[str]) -> list[tuple[str, str]]:
     """email.utils.getaddresses(), parsing leniently as Python 2 did."""
     return email.utils.getaddresses(fieldvalues, **_getaddresses_lenient)
 
 
-def parseaddr(addr):
+def parseaddr(addr: str) -> tuple[str, str]:
     """email.utils.parseaddr(), parsing leniently as Python 2 did."""
     return email.utils.parseaddr(addr, **_parseaddr_lenient)
 
@@ -326,7 +334,7 @@ def parseaddr(addr):
 _specialsre = re.compile(r'[][\\()<>@,:;".]')
 _escapesre = re.compile(r'[][\\()"]')
 
-def formataddr(pair):
+def formataddr(pair: tuple[str | None, str]) -> str:
     """email.utils.formataddr() as Python 2 had it, for text Mailman shows.
 
     Python 3's encodes a non-ASCII name as an RFC 2047 word (or raises
@@ -350,7 +358,7 @@ _badchars = re.compile(r'[][()<>|:;^,\\"\000-\037\177-\U0010ffff]')
 # Only characters allowed in domain parts.
 _valid_domain = re.compile('[-a-z0-9]', re.IGNORECASE | re.ASCII)
 
-def ValidateEmail(s):
+def ValidateEmail(s: str | list[str] | tuple[str, ...]) -> None:
     """Verify that an email address isn't grossly evil."""
     # If a user submits a form or URL with post data or query fragments
     # with multiple occurrences of the same variable, we can get a list
@@ -383,7 +391,7 @@ def ValidateEmail(s):
 # line in the mailman error log. (TK: advisory by Moritz Naumann)
 CRNLpat = re.compile(r'[^\x21-\x7e]')
 
-def GetPathPieces(envar='PATH_INFO'):
+def GetPathPieces(envar: str = 'PATH_INFO') -> list[str] | None:
     path = os.environ.get(envar)
     if path:
         remote = os.environ.get('HTTP_FORWARDED_FOR',
@@ -417,29 +425,33 @@ def GetPathPieces(envar='PATH_INFO'):
 
 
 
-def GetRequestMethod():
+def GetRequestMethod() -> str | None:
     return os.environ.get('REQUEST_METHOD')
 
 
 
 # urllib.parse.quote() leaves `~' alone, where Python 2 quoted it as %7E;
 # keep the URLs, field names and cookie keys browsers may still send back.
-def quote(s, safe='/', encoding=None, errors=None):
+def quote(s: str | bytes, safe: str = '/', encoding: str | None = None,
+          errors: str | None = None) -> str:
     """urllib.parse.quote(), with `~' as %7E.
 
     Text that may hold surrogate escapes needs errors='surrogateescape'.
     """
-    return urllib.parse.quote(s, safe, encoding, errors).replace('~', '%7E')
+    # typeshed: no encoding and errors for bytes, which must then be None.
+    return urllib.parse.quote(s, safe, encoding, errors).replace('~', '%7E')  # type: ignore[arg-type]
 
 
-def quote_plus(s, safe='', encoding=None, errors=None):
+def quote_plus(s: str, safe: str = '', encoding: str | None = None,
+               errors: str | None = None) -> str:
     """urllib.parse.quote_plus(), with `~' as %7E."""
     return urllib.parse.quote_plus(s, safe, encoding, errors).replace(
         '~', '%7E')
 
 
 
-def ScriptURL(target, web_page_url=None, absolute=False):
+def ScriptURL(target: str, web_page_url: str | None = None,
+              absolute: int = False) -> str:
     """target - scriptname only, nothing extra
     web_page_url - the list's configvar of the same name
     absolute - a flag which if set, generates an absolute url
@@ -468,7 +480,7 @@ def ScriptURL(target, web_page_url=None, absolute=False):
 
 
 
-def GetPossibleMatchingAddrs(name):
+def GetPossibleMatchingAddrs(name: str) -> list[str]:
     """returns a sorted list of addresses that could possibly match
     a given name.
 
@@ -488,7 +500,7 @@ def GetPossibleMatchingAddrs(name):
 
 
 
-def List2Dict(L, foldcase=False):
+def List2Dict(L: Iterable[str], foldcase: int = False) -> dict[str, bool]:
     """Return a dict keyed by the entries in the list passed to it."""
     d = {}
     if foldcase:
@@ -512,14 +524,14 @@ for v in _vowels:
         _syllables.append(v+c)
 del c, v
 
-def UserFriendly_MakeRandomPassword(length):
-    syls = []
+def UserFriendly_MakeRandomPassword(length: int) -> str:
+    syls: list[str] = []
     while len(syls) * 2 < length:
         syls.append(random.choice(_syllables))
     return EMPTYSTRING.join(syls)[:length]
 
 
-def Secure_MakeRandomPassword(length):
+def Secure_MakeRandomPassword(length: int) -> str:
     bytesread = 0
     bytes = []
     fd = None
@@ -552,7 +564,7 @@ def Secure_MakeRandomPassword(length):
             os.close(fd)
 
 
-def MakeRandomPassword(length=mm_cfg.MEMBER_PASSWORD_LENGTH):
+def MakeRandomPassword(length: int = mm_cfg.MEMBER_PASSWORD_LENGTH) -> str:
     if mm_cfg.USER_FRIENDLY_PASSWORDS:
         return UserFriendly_MakeRandomPassword(length)
     return Secure_MakeRandomPassword(length)
@@ -561,7 +573,7 @@ def MakeRandomPassword(length=mm_cfg.MEMBER_PASSWORD_LENGTH):
 # Surrogate escapes: the bytes 0x80 to 0xff that did not decode.
 _escaped_bytes = re.compile('([\udc80-\udcff]+)')
 
-def stored_password(password, charset):
+def stored_password(password: str, charset: str) -> str:
     """Return the stored form of a typed password: the bytes received,
     as ASCII text with every other byte as a surrogate escape.
 
@@ -581,10 +593,10 @@ def stored_password(password, charset):
     return b''.join(parts).decode('ascii', 'surrogateescape')
 
 
-def GetRandomSeed():
+def GetRandomSeed() -> str:
     chr1 = int(random.random() * 52)
     chr2 = int(random.random() * 52)
-    def mkletter(c):
+    def mkletter(c: int) -> int:
         if 0 <= c < 26:
             c += 65
         if 26 <= c < 52:
@@ -595,7 +607,7 @@ def GetRandomSeed():
 
 
 
-def set_global_password(pw, siteadmin=True):
+def set_global_password(pw: str | bytes, siteadmin: int = True) -> None:
     if siteadmin:
         filename = mm_cfg.SITE_PW_FILE
     else:
@@ -609,7 +621,7 @@ def set_global_password(pw, siteadmin=True):
         os.umask(omask)
 
 
-def get_global_password(siteadmin=True):
+def get_global_password(siteadmin: int = True) -> str | None:
     if siteadmin:
         filename = mm_cfg.SITE_PW_FILE
     else:
@@ -627,7 +639,8 @@ def get_global_password(siteadmin=True):
     return challenge
 
 
-def check_global_password(response, siteadmin=True):
+def check_global_password(response: str | bytes,
+                          siteadmin: int = True) -> bool | None:
     challenge = get_global_password(siteadmin)
     if challenge is None:
         return None
@@ -635,12 +648,13 @@ def check_global_password(response, siteadmin=True):
 
 
 
-def _escape(s):
+def _escape(s: str) -> str:
     # cgi.escape(s, quote=True): not the single quote
     return html.escape(s, quote=False).replace('"', '&quot;')
 
 _ampre = re.compile('&amp;((?:#[0-9]+|[a-z]+);)', re.IGNORECASE | re.ASCII)
-def websafe(s, doubleescape=False):
+def websafe(s: str | list[str] | tuple[str, ...],
+            doubleescape: bool = False) -> str:
     """Escape &, <, > and the double quote of s for HTML.
 
     The single quote is not escaped: never put the result in an attribute
@@ -665,7 +679,7 @@ def websafe(s, doubleescape=False):
         return _ampre.sub(r'&\1', _escape(s))
 
 
-def nntpsplit(s):
+def nntpsplit(s: str) -> tuple[str, int]:
     parts = s.split(':', 1)
     # int() would also take non-ASCII digits and underscores.
     if len(parts) == 2 and parts[1].isascii() and '_' not in parts[1]:
@@ -680,7 +694,7 @@ def nntpsplit(s):
 
 # Just changing these two functions should be enough to control the way
 # that email address obscuring is handled.
-def ObscureEmail(addr, for_text=False):
+def ObscureEmail(addr: str, for_text: int = False) -> str:
     """Make email address unrecognizable to web spiders, but invertable.
 
     When for_text option is set (not default), make a sentence fragment
@@ -690,7 +704,7 @@ def ObscureEmail(addr, for_text=False):
     else:
         return addr.replace('@', '--at--')
 
-def UnobscureEmail(addr):
+def UnobscureEmail(addr: str) -> str:
     """Invert ObscureEmail() conversion."""
     # Contrived to act as an identity operation on already-unobscured
     # emails, so routines expecting obscured ones will accept both.
@@ -701,7 +715,9 @@ def UnobscureEmail(addr):
 class OuterExit(Exception):
     pass
 
-def findtext(templatefile, dict=None, raw=False, lang=None, mlist=None):
+def findtext(templatefile: str, dict: Mapping[str, Any] | None = None,
+             raw: int = False, lang: str | None = None,
+             mlist: MailList | None = None) -> tuple[str, str]:
     # Make some text from a template file.  The order of searches depends on
     # whether mlist and lang are provided.  Once the templatefile is found,
     # string substitution is performed by interpolation in `dict'.  If `raw'
@@ -793,10 +809,12 @@ def findtext(templatefile, dict=None, raw=False, lang=None, mlist=None):
             if e.errno != errno.ENOENT: raise
             # We never found the template.  BAD!
             raise IOError(errno.ENOENT, 'No template file found', templatefile)
+    template: bytes | str
     try:
         template = fp.read()
     finally:
         fp.close()
+    assert lang is not None
     if IsLanguage(lang):
         charset = GetCharSet(lang)
     else:
@@ -805,7 +823,7 @@ def findtext(templatefile, dict=None, raw=False, lang=None, mlist=None):
         template = template.decode(charset, 'surrogateescape')
     except LookupError:
         charset = 'us-ascii'
-        template = template.decode(charset, 'surrogateescape')
+        template = template.decode(charset, 'surrogateescape')  # type: ignore[union-attr]
     text = template
     if dict is not None:
         try:
@@ -824,7 +842,9 @@ def findtext(templatefile, dict=None, raw=False, lang=None, mlist=None):
     return wrap(text, charset=charset), filename
 
 
-def maketext(templatefile, dict=None, raw=False, lang=None, mlist=None):
+def maketext(templatefile: str, dict: Mapping[str, Any] | None = None,
+             raw: int = False, lang: str | None = None,
+             mlist: MailList | None = None) -> str:
     return findtext(templatefile, dict, raw, lang, mlist)[0]
 
 
@@ -847,7 +867,7 @@ ADMINDATA = {
 # Given a Message.Message object, test for administrivia (eg subscribe,
 # unsubscribe, etc).  The test must be a good guess -- messages that return
 # true get sent to the list admin instead of the entire list.
-def is_administrivia(msg):
+def is_administrivia(msg: email.message.Message) -> bool:
     linecnt = 0
     lines = []
     for line in email.iterators.body_line_iterator(msg):
@@ -876,6 +896,7 @@ def is_administrivia(msg):
         minargs, maxargs = ADMINDATA.get(words[0], (None, None))
         if minargs is None and maxargs is None:
             continue
+        assert minargs is not None and maxargs is not None
         if minargs <= len(words[1:]) <= maxargs:
             # Special case the `set' keyword.  BAW: I don't know why this is
             # here.
@@ -886,7 +907,13 @@ def is_administrivia(msg):
 
 
 
-def GetRequestURI(fallback=None, escape=True):
+@overload
+def GetRequestURI(fallback: str, escape: bool = True) -> str: ...
+@overload
+def GetRequestURI(fallback: None = None,
+                  escape: bool = True) -> str | None: ...
+def GetRequestURI(fallback: str | None = None,
+                  escape: bool = True) -> str | None:
     """Return the full virtual path this CGI script was invoked with.
 
     Newer web servers seems to supply this info in the REQUEST_URI
@@ -906,13 +933,14 @@ def GetRequestURI(fallback=None, escape=True):
     elif 'SCRIPT_NAME' in os.environ and 'PATH_INFO' in os.environ:
         url = os.environ['SCRIPT_NAME'] + os.environ['PATH_INFO']
     if escape:
-        return websafe(url)
+        return websafe(url)  # type: ignore[arg-type]
     return url
 
 
 
 # Wait on a dictionary of child pids
-def reap(kids, func=None, once=False):
+def reap(kids: dict[int, Any], func: Callable[[], object] | None = None,
+         once: bool = False) -> None:
     while kids:
         if func:
             func()
@@ -934,27 +962,27 @@ def reap(kids, func=None, once=False):
             break
 
 
-def GetLanguageDescr(lang):
+def GetLanguageDescr(lang: str) -> str:
     return mm_cfg.LC_DESCRIPTIONS[lang][0]
 
 
-def GetCharSet(lang):
+def GetCharSet(lang: str) -> str:
     return mm_cfg.LC_DESCRIPTIONS[lang][1]
 
-def GetDirection(lang):
+def GetDirection(lang: str) -> str:
     return mm_cfg.LC_DESCRIPTIONS[lang][2]
 
-def IsLanguage(lang):
+def IsLanguage(lang: str | None) -> TypeGuard[str]:
     return lang in mm_cfg.LC_DESCRIPTIONS
 
 
 
-def get_domain():
+def get_domain() -> str:
     host = os.environ.get('HTTP_HOST', os.environ.get('SERVER_NAME'))
     port = os.environ.get('SERVER_PORT')
     # Strip off the port if there is one
-    if port and host.endswith(':' + port):
-        host = host[:-len(port)-1]
+    if port and host.endswith(':' + port):  # type: ignore[union-attr]
+        host = host[:-len(port)-1]  # type: ignore[index]
     if mm_cfg.VIRTUAL_HOST_OVERVIEW and host:
         return websafe(lower_ascii(host))
     else:
@@ -966,7 +994,8 @@ def get_domain():
         return lower_ascii(hostname)
 
 
-def get_site_email(hostname=None, extra=None):
+def get_site_email(hostname: str | None = None,
+                   extra: str | None = None) -> str:
     if hostname is None:
         hostname = mm_cfg.VIRTUAL_HOSTS.get(get_domain(), get_domain())
     if extra is None:
@@ -983,7 +1012,7 @@ def get_site_email(hostname=None, extra=None):
 # so we prepend a monotonically incrementing serial number.  It's highly
 # unlikely that within a single second, there'll be a pid wraparound.
 _serial = 0
-def unique_message_id(mlist):
+def unique_message_id(mlist: MailList) -> str:
     global _serial
     msgid = '<mailman.%d.%d.%d.%s@%s>' % (
         _serial, time.time(), os.getpid(),
@@ -994,7 +1023,7 @@ def unique_message_id(mlist):
 
 # Figure out epoch seconds of midnight at the start of today (or the given
 # 3-tuple date of (year, month, day).
-def midnight(date=None):
+def midnight(date: tuple[int, int, int] | None = None) -> float:
     if date is None:
         date = time.localtime()[:3]
     # -1 for dst flag tells the library to figure it out
@@ -1009,7 +1038,7 @@ def midnight(date=None):
 #    $identifier -> $(identifier)s
 #    ${identifier} -> $(identifier)s
 
-def to_dollar(s):
+def to_dollar(s: str) -> str:
     """Convert from %-strings to $-strings."""
     s = s.replace('$', '$$').replace('%%', '%')
     parts = cre.split(s)
@@ -1021,7 +1050,7 @@ def to_dollar(s):
     return EMPTYSTRING.join(parts)
 
 
-def to_percent(s):
+def to_percent(s: str) -> str:
     """Convert from $-strings to %-strings."""
     s = s.replace('%', '%%').replace('$$', '$')
     parts = dre.split(s)
@@ -1035,7 +1064,7 @@ def to_percent(s):
     return EMPTYSTRING.join(filter(None, parts))
 
 
-def dollar_identifiers(s):
+def dollar_identifiers(s: str) -> dict[str, bool]:
     """Return the set (dictionary) of identifiers found in a $-string."""
     d = {}
     for name in filter(None, [b or c or None for a, b, c in dre.findall(s)]):
@@ -1043,7 +1072,7 @@ def dollar_identifiers(s):
     return d
 
 
-def percent_identifiers(s):
+def percent_identifiers(s: str) -> dict[str, bool]:
     """Return the set (dictionary) of identifiers found in a %-string."""
     d = {}
     for name in cre.findall(s):
@@ -1057,7 +1086,7 @@ def percent_identifiers(s):
 _entitydefs = dict((name, chr(cp) if cp <= 0xff else '&#%d;' % cp)
                    for name, cp in html.entities.name2codepoint.items())
 
-def _charref(digits):
+def _charref(digits: str) -> int:
     # ASCII digits only, as int() of bytes took; no surrogates, which in
     # text stand for undecodable bytes.
     if not digits.isascii() or '_' in digits:
@@ -1071,7 +1100,7 @@ def _charref(digits):
 # Lone surrogates (a narrow build of Python 2 could store others too)
 _surrogate_escapes = re.compile('[\ud800-\udfff]')
 
-def _replace_undecodable(s):
+def _replace_undecodable(s: str) -> str:
     # As Python 2's 'replace' decoding: the results are stored and go into
     # mail headers, where a surrogate cannot be encoded.
     return _surrogate_escapes.sub('\ufffd', s)
@@ -1079,7 +1108,7 @@ def _replace_undecodable(s):
 
 # Utilities to canonicalize a string, which means un-HTML-ifying the string to
 # produce text.  Undecodable bytes become U+FFFD.
-def canonstr(s, lang=None):
+def canonstr(s: str | bytes, lang: str | None = None) -> str:
     if isinstance(s, bytes):
         # We want the default fallback to be iso-8859-1 even if the language
         # is English (us-ascii).  This seems like a practical compromise so
@@ -1097,7 +1126,7 @@ def canonstr(s, lang=None):
         s = _replace_undecodable(s)
     newparts = []
     parts = re.split(r'&(?P<ref>[^;]+);', s)
-    def appchr(i):
+    def appchr(i: int) -> None:
         newparts.append(chr(i))
     while True:
         newparts.append(parts.pop(0))
@@ -1123,7 +1152,7 @@ def canonstr(s, lang=None):
 # the charset of the given language, which is the character set that the page
 # will be rendered in, and failing that, replaces all non-ASCII characters with
 # their html references.  It returns text.
-def uncanonstr(s, lang=None):
+def uncanonstr(s: str | bytes | None, lang: str | None = None) -> str:
     if s is None:
         s = ''
     if lang is None:
@@ -1142,7 +1171,7 @@ def uncanonstr(s, lang=None):
         return uquote(s)
 
 
-def uquote(s):
+def uquote(s: str | bytes) -> str:
     if isinstance(s, bytes):
         # One reference for each byte.
         s = s.decode('iso-8859-1')
@@ -1163,7 +1192,7 @@ def uquote(s):
 # breaks at \v, \f, \x1c-\x1e, \x85, \u2028 and \u2029.
 _linebreaks = re.compile(r'\r\n?|\n')
 
-def oneline(s, cset):
+def oneline(s: str | bytes, cset: str) -> str:
     # Decode header string in one line and convert into specified charset.
     # Decoded text holds only characters of cset, with '?' for those that
     # cset lacks; a header returned as it is may hold others.
@@ -1171,7 +1200,7 @@ def oneline(s, cset):
         try:
             s = s.decode(cset, 'surrogateescape')
         except LookupError:
-            s = s.decode('us-ascii', 'surrogateescape')
+            s = s.decode('us-ascii', 'surrogateescape')  # type: ignore[union-attr]
     try:
         if not s.isascii():
             # Raw 8-bit text in a header: not decodable as us-ascii.
@@ -1187,11 +1216,11 @@ def oneline(s, cset):
 
 # Outgoing text: one encoding rule, which never raises, for every edge.
 
-def _is_surrogate_escape(c):
+def _is_surrogate_escape(c: str) -> bool:
     return '\udc80' <= c <= '\udcff'
 
 
-def _encode_errors(exc, html):
+def _encode_errors(exc: UnicodeError, html: bool) -> tuple[str | bytes, int]:
     if not isinstance(exc, UnicodeEncodeError):
         raise exc
     text = exc.object
@@ -1218,7 +1247,7 @@ codecs.register_error('mailman-text', lambda exc: _encode_errors(exc, False))
 codecs.register_error('mailman-html', lambda exc: _encode_errors(exc, True))
 
 
-def encode_text(text, charset, html=False):
+def encode_text(text: str, charset: str, html: bool = False) -> bytes:
     """Return text encoded in charset for output, never raising.
 
     A surrogate escape becomes the byte it stands for; a character charset
@@ -1232,7 +1261,7 @@ def encode_text(text, charset, html=False):
     return text.encode(charset, 'mailman-text')
 
 
-def _charset_bytes(text, charset):
+def _charset_bytes(text: str, charset: email.charset.Charset) -> bytes:
     # text encoded in the output charset of an email.charset.Charset.  Where
     # the input charset differs (euc-jp, which goes out as iso-2022-jp),
     # raw bytes in text are taken to be in the input charset, as Python 2
@@ -1252,7 +1281,7 @@ def _charset_bytes(text, charset):
 _qp_quoted = re.compile('[^ !-<>-~\t]')
 _qp_eols = re.compile('\r\n|\r|\n')
 
-def _qp_body_encode(data, maxlinelen=76, eol='\n'):
+def _qp_body_encode(data: bytes, maxlinelen: int = 76, eol: str = '\n') -> str:
     # data is bytes; the result is ASCII text.  Line ends of any kind
     # become eol (Python 2 first made them CRLF with fix_eols()).
     if not data:
@@ -1300,7 +1329,8 @@ def _qp_body_encode(data, maxlinelen=76, eol='\n'):
     return ''.join(encoded_body)
 
 
-def set_bytes_payload(msg, data, charset):
+def set_bytes_payload(msg: email.message.Message, data: bytes,
+                      charset: email.charset.Charset | str) -> None:
     """msg.set_payload(data, charset) as Python 2 did it for bytes data,
     already in the output charset of charset.
     """
@@ -1311,7 +1341,8 @@ def set_bytes_payload(msg, data, charset):
         msg.set_payload(_qp_body_encode(data))
 
 
-def set_text_payload(msg, text, charset):
+def set_text_payload(msg: email.message.Message, text: str,
+                     charset: email.charset.Charset | str) -> None:
     """msg.set_payload(text, charset), encoding by encode_text()'s rule
     instead of raising.
     """
@@ -1320,8 +1351,9 @@ def set_text_payload(msg, text, charset):
     set_bytes_payload(msg, _charset_bytes(text, charset), charset)
 
 
-def make_header_text(text, charset, header_name=None, maxlinelen=76,
-                     continuation_ws=' '):
+def make_header_text(text: str, charset: email.charset.Charset | str,
+                     header_name: str | None = None, maxlinelen: int = 76,
+                     continuation_ws: str = ' ') -> email.header.Header:
     """email.header.Header(text, charset), which would raise on flattening
     for a character charset cannot hold; such characters become '?'.
 
@@ -1342,7 +1374,7 @@ def make_header_text(text, charset, header_name=None, maxlinelen=76,
                                errors='replace')
 
 
-def reconfigure_terminal(*streams):
+def reconfigure_terminal(*streams: TextIO) -> None:
     """Make text streams (default stdout and stderr) write by
     encode_text()'s rule.  Call it once where a tool starts.
     """
@@ -1353,7 +1385,7 @@ def reconfigure_terminal(*streams):
             stream.reconfigure(errors='mailman-text')
 
 
-def strip_verbose_pattern(pattern):
+def strip_verbose_pattern(pattern: str) -> str:
     # Remove white space and comments from a verbose pattern and return a
     # non-verbose, equivalent pattern.  Replace CR and NL in the result
     # with '\\r' and '\\n' respectively to avoid multi-line results.
@@ -1558,7 +1590,7 @@ _encodedchars = re.compile('(&#[0-9]+;?)|(&#x[0-9a-f]+;?)|(%[0-9a-f]{2})',
                            re.IGNORECASE)
 
 
-def _translate(mo):
+def _translate(mo: re.Match[str]) -> str:
     """Translate &#... and %xx encodings into the encoded character."""
     match = mo.group().lower().strip('&#;')
     try:
@@ -1574,7 +1606,7 @@ def _translate(mo):
         return ''
 
 
-def suspiciousHTML(html):
+def suspiciousHTML(html: str) -> bool:
     """Check HTML string for various tags, script language names and
     'onxxx' actions that can be used in XSS attacks.
     Currently, this a very simple minded test.  It just looks for
@@ -1595,9 +1627,9 @@ def suspiciousHTML(html):
 # algorithm at https://publicsuffix.org/list/ to find the "Organizational
 # Domain corresponding to a From: domain.
 
-s_dict = {}
+s_dict: dict[str, bool] = {}
 
-def get_suffixes(url):
+def get_suffixes(url: str | None) -> None:
     """This loads and parses the data from the url argument into s_dict for
     use by get_org_dom."""
     global s_dict
@@ -1634,14 +1666,14 @@ def get_suffixes(url):
         k = '.'.join(parts)
         s_dict[k] = exc
 
-def _get_dom(d, l):
+def _get_dom(d: list[str], l: int) -> str:
     """A helper to get a domain name consisting of the first l+1 labels
     in d."""
     dom = d[:min(l+1, len(d))]
     dom.reverse()
     return '.'.join(dom)
 
-def get_org_dom(domain):
+def get_org_dom(domain: str) -> str:
     """Given a domain name, this returns the corresponding Organizational
     Domain which may be the same as the input."""
     global s_dict
@@ -1671,7 +1703,7 @@ def get_org_dom(domain):
     return _get_dom(d, l)
 
 
-def _resolver():
+def _resolver() -> dns.resolver.Resolver:
     # Behave as dnspython 1's query() with resolve(..., search=True):
     # ignore "options ndots" of resolv.conf, and its 30 second lifetime.
     resolver = dns.resolver.Resolver()
@@ -1682,7 +1714,7 @@ def _resolver():
 
 # This takes an email address, and returns True if DMARC policy is p=reject
 # or possibly quarantine.
-def IsDMARCProhibited(mlist, email):
+def IsDMARCProhibited(mlist: MailList, email: str) -> bool:
     if not dns_resolver:
         # This is a problem; log it.
         syslog('error',
@@ -1706,7 +1738,8 @@ def IsDMARCProhibited(mlist, email):
             return x
     return False
 
-def _DMARCProhibited(mlist, email, dmarc_domain, org=False):
+def _DMARCProhibited(mlist: MailList, email: str, dmarc_domain: str,
+                     org: bool = False) -> bool | Literal['continue']:
 
     try:
         resolver = _resolver()
@@ -1735,8 +1768,8 @@ def _DMARCProhibited(mlist, email, dmarc_domain, org=False):
         return True
     else:
         # Be as robust as possible in parsing the result.
-        results_by_name = {}
-        cnames = {}
+        results_by_name: dict[str, list[str]] = {}
+        cnames: dict[str, str] = {}
         want_names = set([dmarc_domain + '.'])
         for txt_rec in txt_recs.response.answer:
             # Don't be fooled by an answer with uppercase in the name.
@@ -1822,10 +1855,10 @@ def _DMARCProhibited(mlist, email, dmarc_domain, org=False):
 
 # Check a known list in order to auto-moderate verbose members
 # dictionary to remember recent posts.
-recentMemberPostings = {}
+recentMemberPostings: dict[str, list[float]] = {}
 # counter of times through
 clean_count = 0
-def IsVerboseMember(mlist, email):
+def IsVerboseMember(mlist: MailList, email: str) -> bool:
     """For lists that request it, we keep track of recent posts by address.
 A message from an address to a list, if the list requests it, is remembered
 for a specified time whether or not the address is a list member, and if the
@@ -1867,7 +1900,7 @@ fact is returned."""
            )
 
 
-def check_eq_domains(email, domains_list):
+def check_eq_domains(email: str, domains_list: str) -> list[str]:
     """The arguments are an email address and a string representing a
     list of lists in a form like 'a,b,c;1,2' representing [['a', 'b',
     'c'],['1', '2']].  The inner lists are domains which are
@@ -1892,16 +1925,16 @@ def check_eq_domains(email, domains_list):
     domain = lower_ascii(domain)
     domains_list = lower_ascii(re.sub(r'\s', '', domains_list, flags=re.ASCII))
     domains = domains_list.split(';')
-    domains_list = []
+    eq_lists = []
     for d in domains:
-        domains_list.append(d.split(','))
-    for domains in domains_list:
+        eq_lists.append(d.split(','))
+    for domains in eq_lists:
         if domain in domains:
             return [local + '@' + x for x in domains if x != domain]
     return []
 
 
-def _invert_xml(mo):
+def _invert_xml(mo: re.Match[str]) -> str:
     # This is used with re.sub below to convert XML char refs and textual \u
     # escapes to characters.
     try:
@@ -1921,7 +1954,7 @@ def _invert_xml(mo):
         return '\ufffd'
 
 
-def xml_to_unicode(s, cset):
+def xml_to_unicode(s: str | bytes, cset: str) -> str:
     r"""This converts a string s, encoded in cset, to text with translation
     of XML character references and textual \uxxxx escapes.  It is more or less
     the inverse of str.encode(cset, errors='xmlcharrefreplace').  It is
@@ -1937,7 +1970,7 @@ def xml_to_unicode(s, cset):
     us = re.sub('(?i)\\\\(u[a-f0-9]{4})', _invert_xml, us)
     return us
 
-def banned_ip(ip):
+def banned_ip(ip: str) -> bool:
     if not dns_resolver:
         return False
     if have_ipaddress:
@@ -1963,12 +1996,13 @@ def banned_ip(ip):
         return False
     if not ans:
         return False
+    assert ans.rrset is not None
     text = ans.rrset.to_text()
     if re.search(r'127\.0\.0\.[2-7]$', text, re.MULTILINE):
         return True
     return False
 
-def banned_domain(email):
+def banned_domain(email: str) -> bool:
     if not dns_resolver:
         return False
 
@@ -1984,6 +2018,7 @@ def banned_domain(email):
         return False
     if not ans:
         return False
+    assert ans.rrset is not None
     text = ans.rrset.to_text()
     if re.search(r'127\.0\.1\.\d{1,3}$', text, re.MULTILINE):
         if not re.search(r'127\.0\.1\.255$', text, re.MULTILINE):
@@ -1991,31 +2026,35 @@ def banned_domain(email):
     return False
 
 
-def captcha_display(mlist, lang, captchas):
+def captcha_display(mlist: MailList, lang: str,
+                    captchas: dict[str, list[tuple[str, str]]]
+                    ) -> tuple[str, str, str]:
     """Returns a CAPTCHA question, the HTML for the answer box, and
     the data to be put into the CSRF token"""
     if not lang in captchas:
         lang = 'en'
-    captchas = captchas[lang]
-    idx = random.randrange(len(captchas))
-    question = captchas[idx][0]
+    entries = captchas[lang]
+    idx = random.randrange(len(entries))
+    question = entries[idx][0]
     box_html = mlist.FormatBox('captcha_answer', size=30)
     # Remember to encode the language in the index so that we can get it out
     # again!
     return (websafe(question), box_html, lang + "-" + str(idx))
 
-def captcha_verify(idx, given_answer, captchas):
+def captcha_verify(idx: str, given_answer: str,
+                   captchas: dict[str, list[tuple[str, str]]]
+                   ) -> re.Match[str] | bool | None:
     try:
-        (lang, idx) = idx.split("-")
-        idx = int(idx)
+        (lang, num) = idx.split("-")
+        i = int(num)
     except ValueError:
         return False
     if not lang in captchas:
         return False
-    captchas = captchas[lang]
-    if not idx in range(len(captchas)):
+    entries = captchas[lang]
+    if not i in range(len(entries)):
         return False
     # Check the given answer.
     # We append a `$` to emulate `re.fullmatch`.
-    correct_answer_pattern = captchas[idx][1] + "$"
+    correct_answer_pattern = entries[i][1] + "$"
     return re.match(correct_answer_pattern, given_answer)

@@ -14,10 +14,14 @@
 # along with this program; if not, write to the Free Software 
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
 
+from __future__ import annotations
+
 import importlib
 import importlib.abc
 import importlib.machinery
 import sys
+from collections.abc import Sequence
+from types import ModuleType
 
 
 class _AliasLoader(importlib.abc.Loader):
@@ -29,7 +33,8 @@ class _AliasLoader(importlib.abc.Loader):
     resolved by the import system again, after the finder returned.
     """
 
-    def create_module(self, spec):
+    def create_module(
+            self, spec: importlib.machinery.ModuleSpec) -> ModuleType:
         try:
             module = importlib.import_module('Mailman.' + spec.name)
         except BaseException:
@@ -41,7 +46,7 @@ class _AliasLoader(importlib.abc.Loader):
         self.spec = module.__spec__
         return module
 
-    def exec_module(self, module):
+    def exec_module(self, module: ModuleType) -> None:
         # The import system has just set __spec__ to the alias's; put the
         # real one back, for importlib.reload() and pickling by reference.
         module.__spec__ = self.spec
@@ -57,7 +62,9 @@ class _SiteFileFinder(importlib.abc.MetaPathFinder):
 
     names = ('Defaults', 'mm_cfg')
 
-    def find_spec(self, fullname, path=None, target=None):
+    def find_spec(self, fullname: str, path: Sequence[str] | None = None,
+                  target: ModuleType | None = None
+                  ) -> importlib.machinery.ModuleSpec | None:
         if path is not None or fullname not in self.names:
             return None
         return importlib.machinery.ModuleSpec(fullname, _AliasLoader())
