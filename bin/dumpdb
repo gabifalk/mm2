@@ -46,9 +46,11 @@ Python pickle.  In either case, if you want to override the default assumption
 """
 
 from __future__ import print_function
+from __future__ import annotations
 
 import sys
 import getopt
+from typing import Any, NoReturn
 
 import paths
 # Import this /after/ paths so that the sys.path is properly hacked
@@ -60,7 +62,7 @@ COMMASPACE = ', '
 
 
 
-def usage(code, msg=''):
+def usage(code: int, msg: str | getopt.GetoptError = '') -> NoReturn:
     if code:
         fd = sys.stderr
     else:
@@ -75,7 +77,7 @@ def usage(code, msg=''):
 # The values are shown as Python 2's pprint showed them (see
 # Storage.py2repr()).
 
-def write(text):
+def write(text: str | bytes) -> None:
     # Python 2 printed the bytes of a str as they are.
     if isinstance(text, str):
         text = text.encode('utf-8', 'surrogateescape')
@@ -84,7 +86,7 @@ def write(text):
     sys.stdout.buffer.flush()
 
 
-def _format(obj, out, indent, allowance):
+def _format(obj: Any, out: list[str], indent: int, allowance: int) -> None:
     # Python 2.7's PrettyPrinter._format(), with indent=4 and width=80.
     rep = Storage.py2repr(obj)
     seplines = len(rep) > 80 - 1 - indent - allowance
@@ -121,14 +123,14 @@ def _format(obj, out, indent, allowance):
     out.append(rep)
 
 
-def pprint(obj):
-    out = []
+def pprint(obj: Any) -> None:
+    out: list[str] = []
     _format(obj, out, 0, 0)
     write(''.join(out))
 
 
 
-def main():
+def main() -> list[Any]:
     try:
         opts, args = getopt.getopt(sys.argv[1:], 'mphn',
                                    ['marshal', 'pickle', 'help', 'noprint'])

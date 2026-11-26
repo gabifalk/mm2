@@ -35,6 +35,7 @@ some previous version.  It knows about versions back to 1.0b4 (?).
 """
 
 from __future__ import print_function
+from __future__ import annotations
 
 import os
 import sys
@@ -42,6 +43,7 @@ import time
 import errno
 import getopt
 import shutil
+from typing import IO, Any, NoReturn
 
 import paths
 import email.errors
@@ -67,7 +69,7 @@ PROGRAM = sys.argv[0]
 
 
 
-def calcversions():
+def calcversions() -> tuple[int, int]:
     # Returns a tuple of (lastversion, thisversion).  If the last version
     # could not be determined, lastversion will be FRESH or NOTFRESH,
     # depending on whether this installation appears to be fresh or not.  The
@@ -97,14 +99,14 @@ def calcversions():
 
 
 
-def makeabs(relpath):
+def makeabs(relpath: str) -> str:
     return os.path.join(mm_cfg.PREFIX, relpath)
 
-def make_varabs(relpath):
+def make_varabs(relpath: str) -> str:
     return os.path.join(mm_cfg.VAR_PREFIX, relpath)
 
 
-def move_language_templates(mlist):
+def move_language_templates(mlist: MailList.MailList) -> None:
     listname = mlist.internal_name()
     print(C_('Fixing language templates: %(listname)s'))
     # Mailman 2.1 has a new cascading search for its templates, defined and
@@ -191,7 +193,7 @@ def move_language_templates(mlist):
 
 
 
-def dolist(listname):
+def dolist(listname: str) -> int:
     errors = 0
     mlist = MailList.MailList(listname, lock=0)
     try:
@@ -381,7 +383,7 @@ script.
 
 
 
-def archive_path_fixer(unused_arg, dir, files):
+def archive_path_fixer(unused_arg: str, dir: str, files: list[str]) -> None:
     # Called for each directory under the old html archives to fix the
     # perms of its entries.
     for f in files:
@@ -394,7 +396,7 @@ def archive_path_fixer(unused_arg, dir, files):
         elif os.path.isfile(abs):
             os.chmod(abs, 0o664)
 
-def remove_old_sources(module):
+def remove_old_sources(module: str) -> None:
     # Also removes old directories.
     src = '%s/%s' % (mm_cfg.PREFIX, module)
     pyc = src + "c"
@@ -414,7 +416,7 @@ def remove_old_sources(module):
             print(C_("couldn't remove old file %(pyc)s -- %(rest)s"))
 
 
-def update_qfiles():
+def update_qfiles() -> None:
     print(C_('updating old qfiles'))
     prefix = repr(time.time()) + '+'
     # Be sure the qfiles/in directory exists (we don't really need the
@@ -463,7 +465,7 @@ def update_qfiles():
 
 
 # Implementations taken from the pre-2.1.5 Switchboard
-def ext_read(filename):
+def ext_read(filename: str) -> dict[str, Any]:
     fp = open(filename, 'rb')
     try:
         d = Storage.queue_metadata_from_raw(Storage.load_marshal(fp))
@@ -486,7 +488,7 @@ def ext_read(filename):
     return d
 
 
-def load_message(fp):
+def load_message(fp: IO[bytes]) -> Message.Message:
     # The message of a .pck file: a message object pickled by Python 2,
     # or its text (a Python 2 str, or a str that Python 3 pickled).
     raw = Storage.load_pickle(fp)
@@ -495,13 +497,14 @@ def load_message(fp):
     return Storage.message_from_raw(raw)
 
 
-def unreadable(path, error):
+def unreadable(path: str, error: Exception) -> None:
     # A file that cannot be read is left where it is.
     print(C_('Warning!  Cannot read %(path)s, leaving it in place: '
              '%(error)s'))
 
 
-def dequeue(filebase):
+def dequeue(filebase: str
+            ) -> tuple[Message.Message | None, dict[str, Any] | None]:
     # Calculate the .db and .msg filenames from the given filebase.
     msgfile = os.path.join(filebase + '.msg')
     pckfile = os.path.join(filebase + '.pck')
@@ -520,7 +523,7 @@ def dequeue(filebase):
     except EnvironmentError as e:
         if e.errno != errno.ENOENT: raise
         data = {}
-        dbfile = None
+        dbfile = None  # type: ignore[assignment]
     except Storage.CorruptDataError as e:
         unreadable(dbfile, e)
         return None, None
@@ -561,6 +564,7 @@ def dequeue(filebase):
                 # MIME encapsulation was broken.  For now, there's not
                 # much we can do about it.
                 print(C_('message is unparsable: %(filebase)s'))
+                assert msgfp is not None
                 msgfp.close()
                 msgfp = None
                 if mm_cfg.QRUNNER_SAVE_BAD_MESSAGES:
@@ -571,8 +575,9 @@ def dequeue(filebase):
                         mm_cfg.BADQUEUE_DIR, filebase + '.txt'))
                 else:
                     os.unlink(msgfile)
-                msg = data = None
+                msg = data = None  # type: ignore[assignment]
         except Storage.CorruptDataError as e:
+            assert msgfp is not None
             if os.fstat(msgfp.fileno()).st_size:
                 unreadable(pckfile, e)
                 return None, None
@@ -588,7 +593,8 @@ def dequeue(filebase):
 
 
 
-def repend(mlist, cookie, data):
+def repend(mlist: MailList.MailList, cookie: str, data: tuple[Any, ...]
+           ) -> None:
     # A record that Mailman 2.1 could not have stored (text that is not
     # ASCII where it stores a byte string, which only a damaged database
     # holds) is reported and skipped; the other records are pended.
@@ -601,10 +607,10 @@ def repend(mlist, cookie, data):
                mlist.internal_name(), cookie, e)
 
 
-def update_pending():
+def update_pending() -> None:
     file20 = os.path.join(mm_cfg.DATA_DIR, 'pending_subscriptions.db')
     file214 = os.path.join(mm_cfg.DATA_DIR, 'pending.pck')
-    db = None
+    db: dict[Any, Any] | None = None
     # A file that cannot be read is kept.
     kept = []
     # Try to load the Mailman 2.0 file
@@ -652,10 +658,10 @@ def update_pending():
     # is a member of.  For the HELD_MESSAGE operation, we can check the list's
     # requests.pck file for correlation.  Evictions will take care of any
     # misdirected pendings.
-    reenables_by_list = {}
-    addrops_by_address = {}
+    reenables_by_list: dict[str, list[tuple[Any, Any]]] = {}
+    addrops_by_address: dict[str, list[tuple[Any, Any]]] = {}
     holds_by_id = {}
-    subs_by_address = {}
+    subs_by_address: dict[str, list[tuple[Any, Any]]] = {}
     for key, val in db.items():
         if key in ('evictions', 'version'):
             continue
@@ -727,7 +733,7 @@ def update_pending():
 
 
 
-def main():
+def main() -> int | None:
     errors = 0
     # get rid of old stuff
     print(C_('getting rid of old source files'))
@@ -741,7 +747,7 @@ def main():
     listnames = Utils.list_names()
     if not listnames:
         print(C_('no lists == nothing to do, exiting'))
-        return
+        return None
     #
     # for people with web archiving, make sure the directories
     # in the archiving are set with proper perms for b6.
@@ -836,7 +842,7 @@ NOTE NOTE NOTE NOTE NOTE
 
 
 
-def usage(code, msg=''):
+def usage(code: int, msg: str | getopt.GetoptError = '') -> NoReturn:
     if code:
         fd = sys.stderr
     else:

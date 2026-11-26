@@ -23,6 +23,7 @@
 installation of Mailman. Requires python 2."""
 
 from __future__ import print_function
+from __future__ import annotations
 
 print("""Configuration and build information for Mailman\n""")
 
