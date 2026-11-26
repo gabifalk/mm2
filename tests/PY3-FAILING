@@ -1,7 +1,5 @@
 # Tests that are expected to fail; see "Failing list" in
 # tests/README.  Written by run.py --update-failing; do not edit by hand.
-e2e.test_bin_admin.DbToolsTest.test_check_db
-e2e.test_bin_admin.DbToolsTest.test_dumpdb_pickle_and_marshal
 e2e.test_bin_update.BinUpdateTest.test_qfiles_20_pairs
 e2e.test_bin_update.BinUpdateTest.test_qfiles_21_pairs
 unit.test_delivery_handlers.TaggerBodyTest.test_encoded_keywords_match_in_the_header_not_in_the_body

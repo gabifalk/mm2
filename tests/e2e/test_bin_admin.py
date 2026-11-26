@@ -710,11 +710,16 @@ class DbToolsTest(AdminBase):
         pck = os.path.join(self.tmpdir, 'data.pck')
         db = os.path.join(self.tmpdir, 'data.db')
         other = os.path.join(self.tmpdir, 'data.dat')
-        self.py2('import cPickle, marshal\n'
-                 'obj = {"a": [1, 2], "b": u"x", "c": (3,)}\n'
-                 'cPickle.dump(obj, open(%r, "wb"))\n'
-                 'marshal.dump(obj, open(%r, "wb"))\n'
-                 'marshal.dump(obj, open(%r, "wb"))\n' % (pck, db, other))
+        # Python 2's {'a': [1, 2], 'b': u'x', 'c': (3,)}, as cPickle (at
+        # its default protocol 0) and marshal write it.
+        self.py2('import sys\n'
+                 'sys.path.insert(0, %r)\n'
+                 'from Mailman import Storage\n'
+                 'obj = {b"a": [1, 2], b"b": u"x", b"c": (3,)}\n'
+                 'Storage.dump_pickle(obj, open(%r, "wb"), 0)\n'
+                 'Storage.dump_marshal(obj, open(%r, "wb"))\n'
+                 'Storage.dump_marshal(obj, open(%r, "wb"))\n'
+                 % (env.PREFIX, pck, db, other))
         res = self.run_ok('dumpdb', pck)
         self.golden('dumpdb_pickle', res.out)
         res = self.run_ok('dumpdb', db)
@@ -727,10 +732,11 @@ class DbToolsTest(AdminBase):
         res = self.run_ok('dumpdb', '-m', other)
         self.assertIn(u'[----- start marshal file -----]', res.out)
         self.assertIn(u"'a': [1, 2]", res.out)
-        # -p on a marshal file is an error from the unpickler.
+        # -p on a marshal file is an error from the unpickler (Mailman's
+        # reader of Python 2 pickles).
         res = self.run_bin('dumpdb', '-p', db)
         self.assertNotEqual(res.rc, 0)
-        self.assertIn(u'UnpicklingError', res.err)
+        self.assertIn(u'CorruptDataError: cannot read the pickle', res.err)
         # -n: no pretty printing.
         res = self.run_ok('dumpdb', '-n', pck)
         self.assertEqual(res.out, u'')
