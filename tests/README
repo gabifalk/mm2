@@ -77,6 +77,18 @@ and a second run stops with a message.  Use another --build-dir to run
 two at once.
 
 
+Continuous integration
+----------------------
+
+.github/workflows/tests.yml runs all suites on GitHub Actions for every
+push and pull request: on each supported Python (3.12 to 3.15), once
+more on 3.14 with PYTHONHASHSEED=1 and with PYTHONHASHSEED=2, and on
+3.14 with Python 2.7 installed, so that the tests which let Mailman
+2.1.39 read the data of this version run too (that job fetches the whole
+history: it builds 2.1.39 from it).  The logs of a failed run are kept
+as an artifact.
+
+
 Coverage
 --------
 
