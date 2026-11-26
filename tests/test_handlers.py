@@ -1979,7 +1979,8 @@ It rocks!
         eq(len(files), 1)
         msg2, data = self._sb.dequeue(files[0])
         eq(len(data), 3)
-        eq(data['_parsemsg'], False)
+        # The message is queued as its text, which is parsed back.
+        eq(data['_parsemsg'], True)
         eq(data['version'], 3)
         # Clock skew makes this unreliable
         #self.assertTrue(data['received_time'] <= time.time())
