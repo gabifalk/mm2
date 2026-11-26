@@ -26,19 +26,15 @@ elsewhere.
 import os
 import time
 import errno
-import pickle
-import marshal
-from io import StringIO
 
 import email
-from email.mime.message import MIMEMessage
-from email.generator import Generator
 from email.utils import getaddresses
 
 from Mailman import mm_cfg
 from Mailman import Utils
 from Mailman import Message
 from Mailman import Errors
+from Mailman import Storage
 from Mailman.UserDesc import UserDesc
 from Mailman.Queue.sbcache import get_switchboard
 from Mailman.Logging.Syslog import syslog
@@ -71,20 +67,28 @@ class ListAdmin:
 
     def InitTempVars(self):
         self.__db = None
+        self.__forms = None
         self.__filename = os.path.join(self.fullpath(), 'request.pck')
 
     def __opendb(self):
         if self.__db is None:
             assert self.Locked()
+            # A database that cannot be read raises CorruptDataError (Python
+            # 2's unpickler raised its own errors) and is left as it is.
+            forms = Storage.RequestForms()
             try:
-                fp = open(self.__filename)
+                fp = open(self.__filename, 'rb')
                 try:
-                    self.__db = pickle.load(fp)
+                    self.__db = Storage.load_requests(
+                        fp, self.preferred_language, forms=forms,
+                        data_version=self.data_version)
                 finally:
                     fp.close()
+                self.__forms = forms
             except IOError as e:
                 if e.errno != errno.ENOENT: raise
                 self.__db = {}
+                self.__forms = None
                 # put version number in new database
                 self.__db['version'] = IGN, mm_cfg.REQUESTS_FILE_SCHEMA_VERSION
 
@@ -97,11 +101,14 @@ class ListAdmin:
             # should we be as paranoid as for the config.pck file?  Should we
             # use pickle?
             tmpfile = self.__filename + '.tmp'
+            data = Storage.dumps_requests(self.__db, self.preferred_language,
+                                          self.__forms, self.data_version,
+                                          self.internal_name())
             omask = os.umask(0o07)
             try:
-                fp = open(tmpfile, 'w')
+                fp = open(tmpfile, 'wb')
                 try:
-                    pickle.dump(self.__db, fp, 1)
+                    fp.write(data)
                     fp.flush()
                     os.fsync(fp.fileno())
                 finally:
@@ -109,6 +116,7 @@ class ListAdmin:
             finally:
                 os.umask(omask)
             self.__db = None
+            self.__forms = None
             # Do the dance
             os.rename(tmpfile, self.__filename)
 
@@ -159,8 +167,15 @@ class ListAdmin:
         self.__opendb()
         rtype, data = self.__db[id]
         if rtype == HELDMSG:
-            status = self.__handlepost(data, value, comment, preserve,
-                                       forward, addr)
+            try:
+                status = self.__handlepost(data, value, comment, preserve,
+                                           forward, addr)
+            except Storage.CorruptDataError as e:
+                # The message and the request are kept: the moderator can
+                # still discard it, which does not read it.
+                syslog('error', '%s: held message #%s cannot be read: %s',
+                       self.internal_name(), id, e)
+                raise
         elif rtype == UNSUBSCRIPTION:
             status = self.__handleunsubscription(data, value, comment)
         else:
@@ -184,21 +199,16 @@ class ListAdmin:
         id = self.__nextid()
         # get the message sender
         sender = msg.get_sender()
-        # calculate the file name for the message text and write it to disk
-        if mm_cfg.HOLD_MESSAGES_AS_PICKLES:
-            ext = 'pck'
-        else:
-            ext = 'txt'
-        filename = 'heldmsg-%s-%d.%s' % (self.internal_name(), id, ext)
+        # calculate the file name for the message text and write it to disk.
+        # The message is always stored as text, whatever
+        # HOLD_MESSAGES_AS_PICKLES says: readMessage() of every Mailman 2.1
+        # reads it by its extension.
+        filename = 'heldmsg-%s-%d.txt' % (self.internal_name(), id)
         omask = os.umask(0o07)
         try:
-            fp = open(os.path.join(mm_cfg.DATA_DIR, filename), 'w')
+            fp = open(os.path.join(mm_cfg.DATA_DIR, filename), 'wb')
             try:
-                if mm_cfg.HOLD_MESSAGES_AS_PICKLES:
-                    pickle.dump(msg, fp, 1)
-                else:
-                    g = Generator(fp)
-                    g.flatten(msg, 1)
+                fp.write(Storage.message_to_raw(msg))
                 fp.flush()
                 os.fsync(fp.fileno())
             finally:
@@ -234,29 +244,28 @@ class ListAdmin:
             spamfile = DASH.join(parts)
             # Preserve the message as plain text, not as a pickle
             try:
-                fp = open(path)
+                fp = open(path, 'rb')
             except IOError as e:
                 if e.errno != errno.ENOENT: raise
                 return LOST
             try:
                 if path.endswith('.pck'):
-                    msg = pickle.load(fp)
+                    msg = _readpickle(fp, path)
+                    # As Python 2's Generator wrote it: with an envelope
+                    # header, From_ lines mangled.
+                    text = msg.as_bytes(unixfrom=True, mangle_from_=True)
                 else:
                     assert path.endswith('.txt'), '%s not .pck or .txt' % path
-                    msg = fp.read()
+                    text = fp.read()
             finally:
                 fp.close()
             # Save the plain text to a .msg file, not a .pck file
             outpath = os.path.join(mm_cfg.SPAM_DIR, spamfile)
             head, ext = os.path.splitext(outpath)
             outpath = head + '.msg'
-            outfp = open(outpath, 'w')
+            outfp = open(outpath, 'wb')
             try:
-                if path.endswith('.pck'):
-                    g = Generator(outfp)
-                    g.flatten(msg, 1)
-                else:
-                    outfp.write(msg)
+                outfp.write(text)
             finally:
                 outfp.close()
         # Now handle updates to the database
@@ -540,25 +549,33 @@ class ListAdmin:
         #
         # In Mailman 2.1.5 we converted these files to pickles.
         filename = os.path.join(self.fullpath(), 'request.db')
+        forms = Storage.RequestForms()
         try:
-            fp = open(filename)
+            fp = open(filename, 'rb')
             try:
-                self.__db = marshal.load(fp)
+                self.__db = Storage.load_requests(
+                    fp, self.preferred_language, marshalled=True, forms=forms,
+                    data_version=self.data_version)
             finally:
                 fp.close()
+            self.__forms = forms
             os.unlink(filename)
         except IOError as e:
             if e.errno != errno.ENOENT: raise
             filename = os.path.join(self.fullpath(), 'request.pck')
             try:
-                fp = open(filename)
+                fp = open(filename, 'rb')
                 try:
-                    self.__db = pickle.load(fp)
+                    self.__db = Storage.load_requests(
+                        fp, self.preferred_language, forms=forms,
+                        data_version=self.data_version)
                 finally:
                     fp.close()
+                self.__forms = forms
             except IOError as e:
                 if e.errno != errno.ENOENT: raise
                 self.__db = {}
+                self.__forms = None
         for id, x in self.__db.items():
             # A bug in versions 2.1.1 through 2.1.11 could have resulted in
             # just info being stored instead of (op, info)
@@ -607,15 +624,28 @@ class ListAdmin:
 
 def readMessage(path):
     # For backwards compatibility, we must be able to read either a flat text
-    # file or a pickle.
+    # file or a pickle.  A message that cannot be read raises
+    # Storage.CorruptDataError, naming the file.
     ext = os.path.splitext(path)[1]
-    fp = open(path)
+    fp = open(path, 'rb')
     try:
         if ext == '.txt':
-            msg = email.message_from_file(fp, Message.Message)
+            try:
+                msg = Storage.message_from_raw(fp.read())
+            except Storage.CorruptDataError as e:
+                raise Storage.CorruptDataError('%s: %s' % (path, e)) from e
         else:
             assert ext == '.pck'
-            msg = pickle.load(fp)
+            msg = _readpickle(fp, path)
     finally:
         fp.close()
     return msg
+
+
+def _readpickle(fp, path):
+    # A held message that Mailman on Python 2 pickled (the default of
+    # HOLD_MESSAGES_AS_PICKLES there).
+    try:
+        return Storage.message_from_raw(Storage.load_pickle(fp))
+    except Storage.CorruptDataError as e:
+        raise Storage.CorruptDataError('%s: %s' % (path, e)) from e

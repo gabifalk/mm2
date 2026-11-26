@@ -3170,3 +3170,327 @@ def bounce_event_from_raw(raw):
             or [type(x) for x in day] != [int] * 3):
         raise CorruptDataError('bounce event day %s' % _short(day))
     return (_text(listname), _text(addr), day, message_from_raw(msg))
+
+
+# =====================================================================
+# Administrative requests: request.pck and request.db
+#
+# ListAdmin keeps the requests that wait for a moderator in a dict,
+# pickled at protocol 1 (request.pck) or, before 2.1.5, marshalled
+# (request.db): {id: (op, info), 'version': (0, 1)}, where op is 1 for
+# a held message, 2 for a subscription and 3 for an unsubscription:
+#
+#   1  (time, sender, subject, reason, filename, msgdata)
+#   2  (time, address, fullname, password, digest, language)
+#   3  address
+#
+# Strings are byte strings, except the full name of a subscription
+# (unicode since 2.1.3).  Only the subject, the reason and the metadata's
+# rejection notice and topic names are text in the list's charset.
+# The older layouts (Mailman 2.0, bare info tuples of 2.1.5 to 2.1.11)
+# are read as they are for ListAdmin._UpdateRecords().
+
+__all__ += ['RequestForms', 'dump_requests', 'dumps_requests',
+            'load_requests', 'loads_requests']
+
+_HELDMSG = 1
+_SUBSCRIPTION = 2
+_UNSUBSCRIPTION = 3
+
+
+class _BytesRule(_StrRule):
+    # As _AsciiRule, but other characters go in the list's charset or
+    # UTF-8 instead of being refused.
+    def encode(self, s, ctx):
+        try:
+            return s.encode(ctx.charset, 'surrogateescape')
+        except UnicodeEncodeError:
+            pass
+        out = []
+        for c in s:
+            try:
+                out.append(c.encode(ctx.charset, 'surrogateescape'))
+            except UnicodeEncodeError:
+                out.append(c.encode('utf-8'))
+        return b''.join(out)
+
+
+_BYTES = _BytesRule('BYTES', ascii=True)
+_MSGDATA = object()
+# The metadata keys whose strings are text in the list's charset.
+_MSGDATA_TEXT = frozenset(['rejection_notice', 'topichits'])
+
+
+class _Field:
+    __slots__ = ('rule', 'name')
+
+    def __init__(self, rule, name):
+        self.rule = rule
+        self.name = name
+
+
+_TIME = _Field(_BYTES, 'time')
+_DIGEST = _Field(_BYTES, 'digest')
+_ADDRESS = _Field(_ASCII, 'address')
+_PASSWORD = _Field(_ASCII, 'password')
+_LANGUAGE = _Field(_ASCII, 'language')
+
+
+_HELD_RULES = (_TIME, _Field(_BYTES, 'sender'), _Field(_TEXT, 'subject'),
+               _Field(_TEXT, 'reason'), _Field(_ASCII, 'filename'),
+               _MSGDATA)
+_SUBSCRIPTION_RULES = {
+    6: (_TIME, _ADDRESS, _Field(_NAME, 'fullname'), _PASSWORD, _DIGEST,
+        _LANGUAGE),
+    5: (_TIME, _ADDRESS, _PASSWORD, _DIGEST, _LANGUAGE),     # Mailman 2.0
+    4: (_TIME, _ADDRESS, _PASSWORD, _DIGEST),                # Mailman 2.0
+}
+
+
+class RequestForms:
+    """The raw entries load_requests() read, by key: dump_requests()
+    writes an entry as read while it still reads as the value written.
+    """
+
+    def __init__(self):
+        self.entries = {}
+
+    def __repr__(self):
+        return '<RequestForms of %d entries>' % len(self.entries)
+
+
+def _info_rules(op, info):
+    if type(info) is not tuple:
+        return _BYTES
+    if op == _HELDMSG and len(info) in (5, 6):
+        return _HELD_RULES[:len(info)]
+    if op == _SUBSCRIPTION and len(info) in _SUBSCRIPTION_RULES:
+        return _SUBSCRIPTION_RULES[len(info)]
+    return _BYTES
+
+
+def _entry_rules(entry):
+    # For a raw entry or a decoded one (same shape), telling the layouts
+    # apart as ListAdmin._UpdateRecords() does.
+    if type(entry) is not tuple:
+        return _BYTES
+    if len(entry) == 2 and type(entry[0]) is int:
+        if entry[0] == _UNSUBSCRIPTION:
+            return (None, _ADDRESS)
+        return (None, _info_rules(entry[0], entry[1]))
+    if len(entry) == 6:
+        # A bare info of 2.1.5 to 2.1.11; a digest flag makes it a
+        # subscription.
+        if entry[4] in (0, 1):
+            return _info_rules(_SUBSCRIPTION, entry)
+        return _info_rules(_HELDMSG, entry)
+    return _BYTES
+
+
+def _py2_header_raw_text(raw):
+    if (isinstance(raw, Instance)
+            and (raw.module, raw.name) in _HEADER_CLASSES):
+        return _Py2Header.from_state(raw).encode()
+    return raw
+
+
+def _decode_msgdata(raw, ctx):
+    if type(raw) is not dict:
+        return _decode(raw, _BYTES, ctx, {}, 1)
+    msgdata = {}
+    for k, v in raw.items():
+        key = _decode(k, _BYTES, ctx, {}, 1)
+        rule = _TEXT if key in _MSGDATA_TEXT else _BYTES
+        v = _py2_header_raw_text(v)
+        if type(v) is dict:
+            v = {dk: _py2_header_raw_text(dv) for dk, dv in v.items()}
+        msgdata[key] = _decode(v, rule, ctx, {}, 2)
+    if len(msgdata) < len(raw):
+        raise CorruptDataError('metadata keys that read as the same text: '
+                               '%s' % _short(raw))
+    return msgdata
+
+
+def _decode_entry(raw, rules, ctx):
+    # A fresh memo for each value: temporaries (Header texts) must not
+    # be mistaken for others by their id.
+    if rules is _MSGDATA:
+        return _decode_msgdata(raw, ctx)
+    if type(rules) is tuple:
+        return tuple([_decode_entry(x, r, ctx)
+                      for x, r in zip(raw, rules)])
+    if rules is None:
+        rules = _BYTES
+    elif type(rules) is _Field:
+        rules = rules.rule
+    return _decode(raw, rules, ctx, {}, 1)
+
+
+def _requests_context(language, data_version):
+    # 2.1.39's update recodes the configuration of a Russian or Romanian
+    # list but not its requests, so use the charset of data_version.
+    ctx = _Context(language, {})
+    if (type(data_version) is int and data_version < _RECODED_BEFORE
+            and language in _OLD_CHARSETS):
+        from Mailman import Utils
+        if Utils.GetCharSet(language) == 'utf-8':
+            ctx.charset = _OLD_CHARSETS[language]
+    return ctx
+
+
+def loads_requests(data, language, marshalled=False, forms=None,
+                   data_version=None):
+    """As load_requests(), from the bytes data."""
+    raw = loads_marshal(data) if marshalled else loads_pickle(data)
+    if type(raw) is not dict:
+        raise CorruptDataError('requests database that is not a dict: %s'
+                               % _short(raw))
+    ctx = _requests_context(language, data_version)
+    if forms is not None:
+        forms.entries.clear()
+    db = {}
+    for key, entry in raw.items():
+        if type(key) is int:
+            pass
+        elif type(key) in (bytes, str):
+            key = _ascii_name(key)
+            if not key.isascii():
+                raise CorruptDataError('requests key %s is not ASCII'
+                                       % _short(key))
+            if key in db:
+                raise CorruptDataError('requests key %s stored twice' % key)
+        else:
+            raise CorruptDataError('requests key %s' % _short(key))
+        db[key] = _decode_entry(entry, _entry_rules(entry), ctx)
+        if forms is not None:
+            forms.entries[key] = entry
+    return db
+
+
+def load_requests(fp, language, marshalled=False, forms=None,
+                  data_version=None):
+    """Read a list's request.pck (or, with marshalled true, request.db)
+    from the binary file fp and return its requests as a dict.
+
+    Byte strings are decoded with surrogateescape by their place in the
+    entry: as ASCII, or in the list's charset (see _requests_context())
+    for the text fields.  A Python 2 Header in the metadata becomes its
+    text.  forms, a RequestForms, is filled for dump_requests().
+    Raises CorruptDataError.
+    """
+    return loads_requests(fp.read(), language, marshalled, forms,
+                          data_version)
+
+
+def _plain(value, depth=0):
+    # value with each email Header replaced by the text Python 2's str()
+    # gave of it.
+    t = type(value)
+    if t in _SCALARS or t is Instance:
+        return value
+    if depth >= _CONFIG_DEPTH:
+        raise ValueError('value nested deeper than %d levels'
+                         % _CONFIG_DEPTH)
+    if t is list:
+        return [_plain(x, depth + 1) for x in value]
+    if t is tuple:
+        return tuple([_plain(x, depth + 1) for x in value])
+    if t is dict:
+        return {_plain(k, depth + 1): _plain(v, depth + 1)
+                for k, v in value.items()}
+    import email.header
+    if t is email.header.Header:
+        return _py2_header_text(value)
+    raise TypeError('cannot store a %s in the requests database' % t.__name__)
+
+
+def _encode_msgdata(msgdata, ctx, where):
+    if type(msgdata) is not dict:
+        return _encode(_plain(msgdata), _BYTES, ctx, {}, 1, where)
+    raw = {}
+    dropped = []
+    for k, v in msgdata.items():
+        try:
+            key = _encode(_plain(k), _BYTES, ctx, {}, 1, where)
+            rule = _TEXT if k in _MSGDATA_TEXT else _BYTES
+            value = _encode(_plain(v), rule, ctx, {}, 2,
+                            '%s, metadata %s' % (where, _short(k)))
+        except (TypeError, ValueError):
+            dropped.append(str(k))
+            continue
+        raw[key] = value
+    if len(raw) < len(msgdata) - len(dropped):
+        raise ValueError('metadata in %s with keys that are stored as the '
+                         'same string' % where)
+    if dropped:
+        # Python 2 pickled whatever a handler put there.
+        from Mailman.Logging.Syslog import syslog
+        syslog('error', '%s: metadata not stored: %s', where,
+               ', '.join(sorted(dropped)))
+    return raw
+
+
+def _encode_entry(value, rules, ctx, where):
+    # A fresh memo for each value: _plain() makes temporary copies.
+    if rules is _MSGDATA:
+        return _encode_msgdata(value, ctx, where)
+    if type(rules) is tuple:
+        return tuple([_encode_entry(x, r, ctx, where)
+                      for x, r in zip(value, rules)])
+    if rules is None:
+        rules = _BYTES
+    elif type(rules) is _Field:
+        where = '%s, %s' % (where, rules.name)
+        rules = rules.rule
+    return _encode(_plain(value), rules, ctx, {}, 1, where)
+
+
+def dumps_requests(db, language, forms=None, data_version=None,
+                   listname=None):
+    """Return the requests database db (as load_requests() gives it) as
+    the bytes of a request.pck (protocol 1).
+
+    Strings are written by the same rules load_requests() reads them by.
+    Metadata items that cannot be stored are dropped and logged with
+    listname; an entry that forms recorded is written as read while
+    unchanged (also once _UpdateRecords() wrapped a bare info tuple).
+    Raises TypeError and ValueError for what cannot be stored.
+    """
+    ctx = _requests_context(language, data_version)
+    raw = {}
+    read = {}
+    for key, entry in db.items():
+        if type(key) is int:
+            rawkey = key
+        elif type(key) is str and key.isascii():
+            rawkey = key.encode('ascii')
+        else:
+            raise TypeError('requests key %s is not an int or an ASCII str'
+                            % _short(key))
+        if rawkey in raw:
+            raise ValueError('requests key %s given twice' % _short(key))
+        rules = _entry_rules(entry)
+        kept = _NOTHING
+        if forms is not None:
+            kept = forms.entries.get(key, _NOTHING)
+        if kept is not _NOTHING and _same(
+                _decode_entry(kept, _entry_rules(kept), ctx), entry):
+            rawentry = _as_read(kept, read)
+        elif (kept is not _NOTHING and type(kept) is tuple
+                and len(kept) == 6 and type(entry) is tuple
+                and len(entry) == 2 and type(entry[0]) is int
+                and _same(_decode_entry(kept, _entry_rules(kept), ctx),
+                          entry[1])):
+            rawentry = (entry[0], _as_read(kept, read))
+        else:
+            where = 'request %s' % _short(key)
+            if listname:
+                where = '%s %s' % (listname, where)
+            rawentry = _encode_entry(entry, rules, ctx, where)
+        raw[rawkey] = rawentry
+    return dumps_pickle(raw, 1)
+
+
+def dump_requests(db, fp, language, forms=None, data_version=None,
+                  listname=None):
+    fp.write(dumps_requests(db, language, forms, data_version, listname))

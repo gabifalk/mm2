@@ -1062,9 +1062,9 @@ OWNERS_CAN_ENABLE_PERSONALIZATION = No
 OWNERS_CAN_CHANGE_MEMBER_PASSWORDS = No
 
 # Should held messages be saved on disk as Python pickles or as plain text?
-# The former is more efficient since we don't need to go through the
-# parse/generate roundtrip each time, but the latter might be preferred if you
-# want to edit the held message on disk.
+# This setting no longer has any effect: held messages are always saved as
+# plain text, in files named heldmsg-<listname>-<id>.txt.  Held messages that
+# earlier versions of Mailman saved as pickles (.pck) are still read.
 HOLD_MESSAGES_AS_PICKLES = Yes
 
 # This variable controls the order in which list-specific category options are

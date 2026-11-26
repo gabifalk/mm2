@@ -898,9 +898,134 @@ class ListAdminTest(MailListTestCase):
             'From: s@example.org\nTo: u@%s\nSubject: held\n'
             'Message-ID: <held@example.org>\n\nBody\n' % HOST)
 
-    def held_file(self, id, ext='pck'):
+    def held_file(self, id, ext='txt'):
         return os.path.join(self.mm_cfg.DATA_DIR,
                             'heldmsg-u-%d.%s' % (id, ext))
+
+    def snapshot_file(self, name, release='2.1.39'):
+        import tarfile
+        path = os.path.join(env.SRC, 'tests', 'fixtures', 'upgrade',
+                            release + '.tar.gz')
+        with tarfile.open(path, 'r:gz') as tar:
+            return tar.extractfile(name).read()
+
+    def install_rich_requests(self, corrupt=False):
+        """The requests of the list rich of the 2.1.39 snapshot, two
+        held messages pickled by Python 2, as the requests of u."""
+        self.mlist.Save()
+        with open(os.path.join(self.mlist.fullpath(), 'request.pck'),
+                  'wb') as fp:
+            fp.write(self.snapshot_file('lists/rich/request.pck'))
+        for id in (1, 2):
+            data = self.snapshot_file('data/heldmsg-rich-%d.pck' % id)
+            if corrupt and id == 1:
+                data = data[:len(data) // 2]
+            with open(os.path.join(self.mm_cfg.DATA_DIR,
+                                   'heldmsg-rich-%d.pck' % id), 'wb') as fp:
+                fp.write(data)
+        self.mlist = self.reopen_list(self.mlist)
+
+    def test_held_as_text_whatever_the_setting(self):
+        self.patch(self.mm_cfg, 'HOLD_MESSAGES_AS_PICKLES', 1)
+        id = self.mlist.HoldMessage(self.msg, 'reason')
+        self.assertEqual(self.mlist.GetRecord(id)[4], 'heldmsg-u-%d.txt' % id)
+        self.assertFalse(os.path.exists(self.held_file(id, 'pck')))
+        with open(self.held_file(id), 'rb') as fp:
+            self.assertEqual(fp.read(), self.msg.as_stored_bytes())
+
+    def test_requests_saved_and_loaded(self):
+        msg = self.Message.message_from_bytes(
+            b'From: Ivan <Ivan@Example.RU>\nSubject: \xf0\xd2\xc9\n\nBody\n')
+        self.mlist.preferred_language = 'ru'
+        self.mlist.admin_immed_notify = 0
+        hid = self.mlist.HoldMessage(msg, u'Причина',
+                                     {'rejection_notice': u'Текст',
+                                      'tolist': 1})
+        self.mlist.HoldSubscription('a@example.com', u'Сергей', 'pw', 1,
+                                    'ru')
+        self.mlist.HoldUnsubscription('b@example.com')
+        sid, = self.mlist.GetSubscriptionIds()
+        uid, = self.mlist.GetUnsubscriptionIds()
+        records = [(self.mlist.GetRecordType(i), self.mlist.GetRecord(i))
+                   for i in (hid, sid, uid)]
+        self.mlist.Save()
+        self.mlist = self.reopen_list(self.mlist)
+        self.assertEqual([(self.mlist.GetRecordType(i),
+                           self.mlist.GetRecord(i)) for i in (hid, sid, uid)],
+                         records)
+        held = records[0][1]
+        self.assertEqual(held[1:5], ('ivan@example.ru', u'\udcf0\udcd2\udcc9',
+                                     u'Причина', 'heldmsg-u-%d.txt' % hid))
+        self.assertEqual(held[5], {'rejection_notice': u'Текст',
+                                   'tolist': 1})
+        self.assertEqual(records[1][1][1:],
+                         ('a@example.com', u'Сергей', 'pw', 1, 'ru'))
+        self.assertEqual(records[2][1], 'b@example.com')
+        self.assertEqual(self.mlist.NumRequestsPending(), 3)
+
+    def test_held_pickles_of_python2(self):
+        from Mailman import Storage
+        self.install_rich_requests()
+        self.assertEqual(self.mlist.GetHeldMessageIds(), [1, 2])
+        record = self.mlist.GetRecord(1)
+        self.assertEqual(record[1:5], ('stranger@example.net',
+                                       'Frage zur Liste',
+                                       'Post by non-member to a '
+                                       'members-only list',
+                                       'heldmsg-rich-1.pck'))
+        path = os.path.join(self.mm_cfg.DATA_DIR, 'heldmsg-rich-1.pck')
+        msg = self.ListAdmin.readMessage(path)
+        self.assertEqual(msg['subject'], 'Frage zur Liste')
+        # Preserved as text, as Python 2 did.
+        self.mlist.HandleRequest(1, self.mm_cfg.DISCARD, preserve=1)
+        with open(os.path.join(self.mm_cfg.SPAM_DIR, 'spam-rich-1.msg'),
+                  'rb') as fp:
+            text = fp.read()
+        self.assertTrue(text.startswith(b'From '))
+        self.assertIn(b'\nSubject: Frage zur Liste\n', text)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(self.mlist.GetHeldMessageIds(), [2])
+        self.mlist.Save()
+        self.mlist = self.reopen_list(self.mlist)
+        self.assertEqual(self.mlist.GetHeldMessageIds(), [2])
+
+    def test_unreadable_held_message_is_kept(self):
+        from Mailman import Storage
+        self.install_rich_requests(corrupt=True)
+        path = os.path.join(self.mm_cfg.DATA_DIR, 'heldmsg-rich-1.pck')
+        self.assertRaises(Storage.CorruptDataError,
+                          self.ListAdmin.readMessage, path)
+        for kw in ({'value': self.mm_cfg.APPROVE},
+                   {'value': self.mm_cfg.DISCARD, 'preserve': 1},
+                   {'value': self.mm_cfg.DISCARD, 'forward': 1,
+                    'addr': 'f@example.com'}):
+            with self.subTest(**kw):
+                self.assertRaises(Storage.CorruptDataError,
+                                  self.mlist.HandleRequest, 1, **kw)
+                self.assertEqual(self.mlist.GetHeldMessageIds(), [1, 2])
+                self.assertTrue(os.path.exists(path))
+        self.assertIn('heldmsg-rich-1.pck', self.log('error'))
+        self.assertEqual(self.queued('INQUEUE_DIR'), [])
+        # It can still be discarded without reading it.
+        self.mlist.HandleRequest(1, self.mm_cfg.DISCARD)
+        self.assertEqual(self.mlist.GetHeldMessageIds(), [2])
+        self.assertFalse(os.path.exists(path))
+
+    def test_corrupt_requests_database(self):
+        from Mailman import Storage
+        self.mlist.Save()
+        path = os.path.join(self.mlist.fullpath(), 'request.pck')
+        data = self.snapshot_file('lists/rich/request.pck')
+        with open(path, 'wb') as fp:
+            fp.write(data[:len(data) // 2])
+        self.mlist = self.reopen_list(self.mlist)
+        self.assertRaises(Storage.CorruptDataError,
+                          self.mlist.NumRequestsPending)
+        self.assertRaises(Storage.CorruptDataError,
+                          self.mlist.HoldMessage, self.msg, 'reason')
+        self.mlist.Save()
+        with open(path, 'rb') as fp:
+            self.assertEqual(fp.read(), data[:len(data) // 2])
 
     def test_held_as_text(self):
         self.patch(self.mm_cfg, 'HOLD_MESSAGES_AS_PICKLES', 0)
