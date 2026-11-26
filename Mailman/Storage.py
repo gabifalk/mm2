@@ -3429,3 +3429,354 @@ def dumps_requests(db, language, forms=None, data_version=None,
 def dump_requests(db, fp, language, forms=None, data_version=None,
                   listname=None):
     fp.write(dumps_requests(db, language, forms, data_version, listname))
+
+
+# =====================================================================
+# Archive databases: pipermail.pck, the indexes and the articles
+#
+# pipermail.pck is HyperArchive.getstate() at protocol 0: ASCII byte
+# strings, ints and lists and dicts of them.
+#
+# Each volume has five marshalled index dicts, database/<volume>-<index>:
+#
+#     article   msgid -> the article pickled at protocol 0 (a str)
+#     date      (date, msgid) -> msgid
+#     author    (author, date, msgid) -> msgid
+#     subject   (subject, date, msgid) -> msgid
+#     thread    (thread key, msgid) -> msgid
+#
+# All strings are byte strings except author and subject (unicode since
+# 2.1.9).  DumbBTree sorts keys as Python 2 compares them, which fails
+# for an index mixing unicode with 8-bit byte strings (an old archive
+# continued by a later release).
+#
+# An article is a classic HyperArch.Article whose strings are byte
+# strings, except the values of 'decoded' (unicode).
+#
+# Byte strings are read as text in the list's charset with
+# surrogateescape; ArchiveIndexForms keeps unchanged keys and values,
+# and their sort order, as read.
+
+__all__ += ['ARCHIVE_INDEXES', 'ArchiveIndexForms', 'ByteString',
+            'archive_sort_key',
+            'dumps_archive_index', 'dumps_article', 'dumps_pipermail_state',
+            'loads_archive_index', 'loads_article', 'loads_pipermail_state']
+
+ARCHIVE_INDEXES = ('date', 'author', 'subject', 'article', 'thread')
+_ARTICLE = ('Mailman.Archiver.HyperArch', 'Article')
+# 2.1.39 nests no deeper than 2.
+_ARCHIVE_DEPTH = 100
+# The article index has plain string keys.
+_KEY_LENGTHS = {'date': 2, 'author': 3, 'subject': 3, 'thread': 2}
+# The indexes whose first key item 2.1.39 stores as unicode.
+_UNICODE_FIRST = frozenset(['author', 'subject'])
+
+
+class ByteString(str):
+    """A str to be written as a Python 2 str (bytes in the list's
+    charset) where the rules of dumps_archive_index() would write the
+    first item of a key as unicode: pipermail's author and subject keys
+    when the article has no decoded header (fixAuthor() of an empty
+    author, for one), which 2.1.39 stores as byte strings.
+    """
+
+    __slots__ = ()
+
+
+def _archive_codec(charset):
+    try:
+        codecs.lookup(charset)
+    except (LookupError, TypeError):
+        return 'us-ascii'
+    return charset
+
+
+def _archive_text(raw, codec, where, memo, depth=0):
+    # Shared parts are converted once, by id (memo keeps them alive), so
+    # memory stays proportional to the raw value.
+    t = type(raw)
+    if raw is None or t in (str, bool, int, float):
+        return raw
+    key = id(raw)
+    if key in memo:
+        return memo[key][1]
+    if t is bytes:
+        value = raw.decode(codec, 'surrogateescape')
+    elif depth >= _ARCHIVE_DEPTH:
+        raise CorruptDataError('%s nested too deeply' % where)
+    elif t is list:
+        value = [_archive_text(x, codec, where, memo, depth + 1)
+                 for x in raw]
+    elif t is tuple:
+        value = tuple([_archive_text(x, codec, where, memo, depth + 1)
+                       for x in raw])
+    elif t is dict:
+        value = {}
+        for k, v in raw.items():
+            k = _archive_text(k, codec, where, memo, depth + 1)
+            if k in value:
+                raise CorruptDataError('%s with keys that read as the same '
+                                       'text' % where)
+            value[k] = _archive_text(v, codec, where, memo, depth + 1)
+    else:
+        raise CorruptDataError('%s in %s' % (_short(raw), where))
+    memo[key] = raw, value
+    return value
+
+
+def _archive_raw(value, codec, where, memo, depth=0):
+    t = type(value)
+    if value is None or t in (bytes, bool, int, float):
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key][1]
+    if t is str or t is ByteString:
+        try:
+            raw = value.encode(codec, 'surrogateescape')
+        except UnicodeEncodeError:
+            raise ValueError('cannot store %s in %s: it is not text in %s'
+                             % (_short(value), where, codec)) from None
+    elif depth >= _ARCHIVE_DEPTH:
+        raise ValueError('cannot store %s: nested too deeply' % where)
+    elif t is list:
+        raw = [_archive_raw(x, codec, where, memo, depth + 1) for x in value]
+    elif t is tuple:
+        raw = tuple([_archive_raw(x, codec, where, memo, depth + 1)
+                     for x in value])
+    elif t is dict:
+        raw = {_archive_raw(k, codec, where, memo, depth + 1):
+               _archive_raw(v, codec, where, memo, depth + 1)
+               for k, v in value.items()}
+    else:
+        raise TypeError('cannot store a %s in %s' % (t.__name__, where))
+    memo[key] = value, raw
+    return raw
+
+
+def _unicode_text(value, where):
+    if type(value) is not str:
+        raise TypeError('cannot store a %s as %s' % (type(value).__name__,
+                                                     where))
+    if _has_surrogates(value):
+        raise ValueError('cannot store %s as %s: it holds bytes that did '
+                         'not decode' % (_short(value), where))
+    return value
+
+
+def loads_pipermail_state(data):
+    """Return the archive state dict in data (a pipermail.pck), byte
+    strings as ASCII with surrogate escapes.  Raises CorruptDataError.
+    """
+    raw = loads_pickle(data)
+    if type(raw) is not dict:
+        raise CorruptDataError('archive state %s is not a dict' % _short(raw))
+    state = {}
+    memo = {}
+    for key, value in raw.items():
+        name = _ascii_name(key)
+        if name is None or name in state:
+            raise CorruptDataError('archive state with the name %s'
+                                   % _short(key))
+        state[name] = _archive_text(value, 'ascii', 'archive state %s'
+                                    % name, memo)
+    return state
+
+
+def dumps_pipermail_state(state):
+    """Return the archive state pickled for pipermail.pck (protocol 0),
+    every str as a byte string by the ASCII rule.
+    """
+    if type(state) is not dict:
+        raise TypeError('cannot store a %s as the state of an archive'
+                        % type(state).__name__)
+    raw = {}
+    memo = {}
+    for name, value in state.items():
+        if type(name) is not str:
+            raise TypeError('cannot store the name %s in the state of an '
+                            'archive' % _short(name))
+        where = 'the archive state %s' % name
+        raw[_archive_raw(name, 'ascii', where, memo)] = _archive_raw(
+            value, 'ascii', where, memo)
+    return dumps_pickle(raw, 0)
+
+
+def loads_article(data, charset):
+    """Return the state of the article pickled in data (a value of an
+    article index), byte strings as text in charset with surrogateescape,
+    for HyperArch.Article.__setstate__().  Raises CorruptDataError.
+    """
+    raw = loads_pickle(data)
+    if (not isinstance(raw, Instance) or (raw.module, raw.name) != _ARTICLE
+            or type(raw.state) is not dict):
+        raise CorruptDataError('not a pickled article: %s' % _short(raw))
+    codec = _archive_codec(charset)
+    memo = {}
+    return {name: _archive_text(value, codec, 'article attribute %s' % name,
+                                memo)
+            for name, value in raw.state.items()}
+
+
+def dumps_article(state, charset):
+    """Return the article with the given __getstate__() state pickled as
+    an article index value (protocol 0): the values of 'decoded' as
+    unicode, every other str as a byte string in charset.
+    """
+    if type(state) is not dict:
+        raise TypeError('cannot store a %s as an article'
+                        % type(state).__name__)
+    codec = _archive_codec(charset)
+    raw = {}
+    memo = {}
+    for name, value in state.items():
+        if type(name) is not str or not name.isascii():
+            raise TypeError('cannot store the attribute %s of an article'
+                            % _short(name))
+        where = 'article attribute %s' % name
+        if name == 'decoded':
+            if type(value) is not dict:
+                raise TypeError('cannot store a %s as %s'
+                                % (type(value).__name__, where))
+            value = {_archive_raw(k, 'ascii', where, {}):
+                     _unicode_text(v, '%s[%s]' % (where, _short(k)))
+                     for k, v in value.items()}
+        else:
+            value = _archive_raw(value, codec, where, memo)
+        raw[name] = value
+    return dumps_pickle(Instance(_ARTICLE[0], _ARTICLE[1], raw), 0)
+
+
+class ArchiveIndexForms:
+    """The raw keys and values loads_archive_index() read, for
+    dumps_archive_index() and archive_sort_key()."""
+
+    def __init__(self):
+        self.entries = {}       # key -> (raw key, raw value, value)
+
+    def __repr__(self):
+        return '<ArchiveIndexForms of %d keys>' % len(self.entries)
+
+
+def _index_key_fault(raw, index):
+    if index == 'article':
+        return None if type(raw) in (bytes, str) else 'is not a string'
+    length = _KEY_LENGTHS.get(index)
+    if length is None:
+        return None
+    if (type(raw) is not tuple or len(raw) != length
+            or any(type(x) not in (bytes, str) for x in raw)):
+        return 'is not a tuple of %d strings' % length
+    return None
+
+
+def loads_archive_index(data, charset, index=None, forms=None):
+    """Return the dict in data, a database/<volume>-<index> file.
+
+    index is one of ARCHIVE_INDEXES, or None for any marshalled dict.
+    Byte strings become text in charset with surrogateescape, except
+    the pickled articles of the article index.  Raises CorruptDataError.
+    """
+    raw = loads_marshal(data)
+    if type(raw) is not dict:
+        raise CorruptDataError('archive index %s is not a dict'
+                               % _short(raw))
+    codec = _archive_codec(charset)
+    where = 'archive index %s' % (index or '')
+    out = {}
+    memo = {}
+    for k, v in raw.items():
+        fault = _index_key_fault(k, index)
+        if fault is not None:
+            raise CorruptDataError('a key of %s %s: %s'
+                                   % (where, fault, _short(k)))
+        key = _archive_text(k, codec, where, memo)
+        if key in out:
+            raise CorruptDataError('%s with keys that read as the same text'
+                                   % where)
+        if index == 'article':
+            if type(v) is not bytes:
+                raise CorruptDataError('%s with the value %s'
+                                       % (where, _short(v)))
+            value = v
+        else:
+            if index is not None and type(v) not in (bytes, str):
+                raise CorruptDataError('%s with the value %s'
+                                       % (where, _short(v)))
+            value = _archive_text(v, codec, where, memo)
+        out[key] = value
+        if forms is not None:
+            forms.entries[key] = (k, v, value)
+    return out
+
+
+def _index_key_to_raw(key, codec, index):
+    where = 'a key of the archive index %s' % (index or '')
+    fault = None
+    if index == 'article':
+        if type(key) is not str:
+            fault = True
+    elif index in _KEY_LENGTHS:
+        fault = (type(key) is not tuple or len(key) != _KEY_LENGTHS[index]
+                 or any(type(x) not in (str, ByteString) for x in key))
+    if fault:
+        raise TypeError('cannot store %s as %s' % (_short(key), where))
+    if index in _UNICODE_FIRST and type(key[0]) is not ByteString:
+        return ((_unicode_text(key[0], where),)
+                + _archive_raw(key[1:], codec, where, {}))
+    return _archive_raw(key, codec, where, {})
+
+
+def _py2_order(raw):
+    # Latin-1 keeps the byte order and equals unicode where ASCII.
+    t = type(raw)
+    if t is bytes:
+        return raw.decode('latin-1')
+    if t is tuple:
+        return tuple([_py2_order(x) for x in raw])
+    return raw
+
+
+def archive_sort_key(key, charset, index=None, forms=None):
+    """Return a sort key ordering index keys as Python 2 sorted their raw
+    form; where Python 2 could not compare (8-bit bytes vs unicode),
+    bytes sort as Latin-1.
+    """
+    form = forms.entries.get(key) if forms is not None else None
+    if form is not None:
+        return _py2_order(form[0])
+    return _py2_order(_index_key_to_raw(key, _archive_codec(charset), index))
+
+
+def dumps_archive_index(data, charset, index=None, forms=None):
+    """Return the index data marshalled as DumbBTree stores it.
+
+    Keys (and unchanged values) that forms recorded are written as read;
+    others as 2.1.39 stores them.
+    """
+    if type(data) is not dict:
+        raise TypeError('cannot store a %s as an archive index'
+                        % type(data).__name__)
+    codec = _archive_codec(charset)
+    where = 'the archive index %s' % (index or '')
+    raw = {}
+    for key, value in data.items():
+        form = forms.entries.get(key) if forms is not None else None
+        if form is not None:
+            rawkey = form[0]
+        else:
+            rawkey = _index_key_to_raw(key, codec, index)
+        if form is not None and form[2] is value:
+            rawvalue = form[1]
+        elif index == 'article':
+            if type(value) is not bytes:
+                raise TypeError('cannot store a %s in %s'
+                                % (type(value).__name__, where))
+            rawvalue = value
+        elif index is not None and type(value) is not str:
+            raise TypeError('cannot store a %s in %s'
+                            % (type(value).__name__, where))
+        else:
+            rawvalue = _archive_raw(value, codec, where, {})
+        raw[rawkey] = rawvalue
+    return dumps_marshal(raw)

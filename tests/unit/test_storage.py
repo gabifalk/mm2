@@ -5072,3 +5072,561 @@ class RequestsPython2Test(UnitTestCase):
                                                        'surrogateescape'))
                 self.assertEqual(msgid, '<held-%s@example.net>' % name)
                 self.assertEqual(payload, 'Body\n')
+
+
+# =====================================================================
+# Archive databases: pipermail.pck, the indexes and the articles
+
+# The charset of the language of each list of the snapshots that has one
+# other than English (Russian was KOI8-R before 2.1.19: its bytes read
+# as surrogate escapes then, which is just as lossless).
+ARCHIVE_CHARSETS = {'rich': 'iso-8859-1', 'russian': 'utf-8'}
+
+
+def archive_fixtures():
+    """[(label, kind, charset, index, data)] for every pipermail.pck
+    (kind 'state', index None) and archive index (kind 'index') of the
+    snapshots."""
+    out = []
+    for label, kind, data in fixture_files():
+        parts = label.split('/')
+        if 'archives' not in parts:
+            continue
+        if parts[-1] == 'pipermail.pck':
+            out.append((label, 'state', 'us-ascii', None, data))
+        elif 'database' in parts:
+            listname = parts[parts.index('database') - 1]
+            out.append((label, 'index',
+                        ARCHIVE_CHARSETS.get(listname, 'us-ascii'),
+                        parts[-1].rsplit('-', 1)[1], data))
+    return out
+
+
+def article_instance(**state):
+    return Storage.Instance('Mailman.Archiver.HyperArch', 'Article', state)
+
+
+def article_state(**changes):
+    """The state of an article as HyperArch.Article.__getstate__() gives
+    it in the port, for a message of a German list."""
+    state = {
+        '__listname': 'u', '_lang': 'de', 'sequence': 0,
+        'subject': 'Gr\xfc\xdfe', 'author': '=?utf-8?q?J=C3=B6rg?=',
+        'email': 'j at example.com', 'msgid': '1@x',
+        '_message_id': '<1@x>', '_in_reply_to': None, '_references': None,
+        'in_reply_to': '', 'references': [], 'parentID': None,
+        'threadKey': '01673776800.0-', 'date': '01673776800',
+        'datestr': 'Sun, 15 Jan 2023 10:00:00 +0000',
+        'fromdate': 'Sun Jan 15 10:00:00 2023', 'filename': '000000.html',
+        '_last_article_time': 1673776800, 'headers': {}, 'body': [],
+        'ctype': 'text/plain; charset=iso-8859-1', 'cenc': '8bit',
+        'decoded': {'author': 'J\xf6rg', 'email': 'j at example.com',
+                    'subject': 'Gr\xfc\xdfe', 'stripped': 'gr\xfc\xdfe'},
+    }
+    state.update(changes)
+    return state
+
+
+# What 2.1.39 stores for article_state(): the byte strings in ISO-8859-1.
+ARTICLE_RAW = {
+    '__listname': b'u', '_lang': b'de', 'sequence': 0,
+    'subject': b'Gr\xfc\xdfe', 'author': b'=?utf-8?q?J=C3=B6rg?=',
+    'email': b'j at example.com', 'msgid': b'1@x',
+    '_message_id': b'<1@x>', '_in_reply_to': None, '_references': None,
+    'in_reply_to': b'', 'references': [], 'parentID': None,
+    'threadKey': b'01673776800.0-', 'date': b'01673776800',
+    'datestr': b'Sun, 15 Jan 2023 10:00:00 +0000',
+    'fromdate': b'Sun Jan 15 10:00:00 2023', 'filename': b'000000.html',
+    '_last_article_time': 1673776800, 'headers': {}, 'body': [],
+    'ctype': b'text/plain; charset=iso-8859-1', 'cenc': b'8bit',
+    'decoded': {b'author': 'J\xf6rg', b'email': 'j at example.com',
+                b'subject': 'Gr\xfc\xdfe', b'stripped': 'gr\xfc\xdfe'},
+}
+
+
+class ArchiveLoadTest(StorageTestCase):
+    def test_fixtures_load_and_are_written_as_read(self):
+        counts = {'state': 0, 'index': 0, 'article': 0}
+        for label, kind, charset, index, data in archive_fixtures():
+            with self.subTest(label):
+                counts[kind] += 1
+                if kind == 'state':
+                    state = Storage.loads_pipermail_state(data)
+                    self.assertIsInstance(state['sequence'], int)
+                    self.assertIsInstance(state['archives'], list)
+                    self.assertEqual([k for k in state if type(k) is not str],
+                                     [])
+                    self.assertTypedEqual(
+                        Storage.loads_pickle(
+                            Storage.dumps_pipermail_state(state)),
+                        Storage.loads_pickle(data))
+                    continue
+                forms = Storage.ArchiveIndexForms()
+                db = Storage.loads_archive_index(data, charset, index, forms)
+                self.assertTypedEqual(
+                    Storage.loads_marshal(Storage.dumps_archive_index(
+                        db, charset, index, forms)),
+                    Storage.loads_marshal(data))
+                if index != 'article':
+                    for key, value in db.items():
+                        self.assertEqual(key[-1], value)
+                        self.assertEqual([x for x in key
+                                          if type(x) is not str], [])
+                    continue
+                for msgid, pickled in db.items():
+                    counts['article'] += 1
+                    state = Storage.loads_article(pickled, charset)
+                    self.assertEqual(state['msgid'], msgid)
+                    self.assertEqual(state['body'], [])
+                    self.assertEqual(
+                        [v for v in state['decoded'].values()
+                         if type(v) is not str], [])
+                    # The rules write what Python 2 stored.
+                    self.assertTypedEqual(
+                        Storage.loads_pickle(
+                            Storage.dumps_article(state, charset)),
+                        Storage.loads_pickle(pickled))
+        self.assertEqual(counts, {'state': 24, 'index': 240, 'article': 96})
+
+    def test_byte_strings_are_text_in_the_list_charset(self):
+        raw = {(u'gr\xfc\xdfe', b'01', b'm\xe9@x'): b'm\xe9@x'}
+        data = Storage.dumps_marshal(raw)
+        self.assertEqual(
+            Storage.loads_archive_index(data, 'iso-8859-1', 'subject'),
+            {('gr\xfc\xdfe', '01', 'm\xe9@x'): 'm\xe9@x'})
+        self.assertEqual(
+            Storage.loads_archive_index(data, 'us-ascii', 'subject'),
+            {('gr\xfc\xdfe', '01', 'm\udce9@x'): 'm\udce9@x'})
+        # A charset that Python does not know reads as US-ASCII.
+        self.assertEqual(
+            Storage.loads_archive_index(data, 'no-such', 'subject'),
+            {('gr\xfc\xdfe', '01', 'm\udce9@x'): 'm\udce9@x'})
+        pickled = Storage.dumps_pickle(article_instance(**ARTICLE_RAW), 0)
+        self.assertTypedEqual(Storage.loads_article(pickled, 'iso-8859-1'),
+                              article_state())
+        # The pickled articles of the article index stay bytes.
+        data = Storage.dumps_marshal({b'1@x': pickled})
+        self.assertTypedEqual(
+            Storage.loads_archive_index(data, 'iso-8859-1', 'article'),
+            {'1@x': pickled})
+
+    def test_pipermail_state(self):
+        raw = {b'archives': [b'2023-January'], b'sequence': 3,
+               b'_volre': {b'month': b'^(?P<year>[0-9]{4,4})$'},
+               b'basedir': b'/var/\xe9'}
+        state = Storage.loads_pipermail_state(Storage.dumps_pickle(raw, 0))
+        self.assertTypedEqual(state, {
+            'archives': ['2023-January'], 'sequence': 3,
+            '_volre': {'month': '^(?P<year>[0-9]{4,4})$'},
+            'basedir': '/var/\udce9'})
+        self.assertTypedEqual(
+            Storage.loads_pickle(Storage.dumps_pipermail_state(state)), raw)
+
+    def test_keys_sort_as_python2_sorted_them(self):
+        # Byte strings by their bytes, whatever their text: in UTF-8 the
+        # bytes that do not decode are surrogate escapes, which sort
+        # before U+E000 and later, but their bytes sort after all others.
+        raw = {(b'\xef\xbc\xa1', b'01', b'a'): b'a',
+               (b'\xff', b'01', b'b'): b'b',
+               (b'z', b'01', b'c'): b'c',
+               (b'z', b'00', b'd'): b'd'}
+        forms = Storage.ArchiveIndexForms()
+        db = Storage.loads_archive_index(Storage.dumps_marshal(raw), 'utf-8',
+                                         'subject', forms)
+        order = sorted(db, key=lambda k: Storage.archive_sort_key(
+            k, 'utf-8', 'subject', forms))
+        self.assertEqual([db[k] for k in order], ['d', 'c', 'a', 'b'])
+        # Without the forms the keys are those the port writes: the
+        # subject unicode, sorted by its code points (and one with bytes
+        # that do not decode cannot be written).
+        del db[('\udcff', '01', 'b')]
+        order = sorted(db, key=lambda k: Storage.archive_sort_key(
+            k, 'utf-8', 'subject'))
+        self.assertEqual([db[k] for k in order], ['d', 'c', 'a'])
+        self.assertRaises(ValueError, Storage.archive_sort_key,
+                          ('\udcff', '01', 'b'), 'utf-8', 'subject')
+        # ASCII byte strings and unicode compare as Python 2 compared them.
+        self.assertLess(Storage.archive_sort_key(('a', 'b'), 'utf-8', 'date'),
+                        Storage.archive_sort_key(('a', 'c'), 'utf-8'))
+
+
+class SharedValuesTest(StorageTestCase):
+    """A string or container that a file refers to many times (a pickle
+    writes it once and refers to it again) is converted once and stays
+    shared, so that reading the file takes memory in proportion to it.
+    (A value 40 levels deep in pairs of itself would otherwise take 2**40
+    times the memory; 16 levels keep a failure quick.)"""
+
+    def dag(self, depth=16):
+        x = (b'A' * 1000,)
+        for i in range(depth):
+            x = (x, x)
+        return x
+
+    def assertShared(self, value, depth=16):
+        for i in range(depth):
+            # (assertIs would print 2**16 copies)
+            self.assertTrue(value[0] is value[1], 'not shared at level %d'
+                            % i)
+            value = value[0]
+        self.assertEqual(value, ('A' * 1000,))
+
+    def test_archive_state(self):
+        data = Storage.dumps_pickle({b'archives': self.dag()}, 1)
+        state = Storage.loads_pipermail_state(data)
+        self.assertShared(state['archives'])
+        self.assertLess(len(Storage.dumps_pipermail_state(state)),
+                        2 * len(data))
+
+    def test_article(self):
+        raw = Storage.Instance('Mailman.Archiver.HyperArch', 'Article',
+                               {'references': self.dag()})
+        data = Storage.dumps_pickle(raw, 0)
+        state = Storage.loads_article(data, 'us-ascii')
+        self.assertShared(state['references'])
+        self.assertLess(len(Storage.dumps_article(state, 'us-ascii')),
+                        2 * len(data))
+
+
+class ArchiveCorruptTest(StorageTestCase):
+    def assertCorrupt(self, load, *args):
+        with self.assertRaises(Storage.CorruptDataError):
+            load(*args)
+
+    def test_indexes_mailman_never_stored(self):
+        m = Storage.dumps_marshal
+        for index, raw in (
+                ('date', [b'x']),
+                ('date', {b'x': b'y'}),
+                ('date', {(b'a', b'b', b'c'): b'c'}),
+                ('author', {(b'a', 1, b'c'): b'c'}),
+                ('thread', {(b'a', b'b'): 1}),
+                ('article', {(b'a',): b'pickle'}),
+                ('article', {b'a': u'pickle'}),
+                # Python 2 cannot sort these either.
+                ('author', {(u'\xe9', b'1', b'a'): b'a',
+                            (b'\xe9', b'1', b'a'): b'a'}),
+                (None, {b'a': [b'x', 1.5, {b'k': (None, True)}],
+                        b'b': Storage.Instance('Mailman.UserDesc',
+                                               'UserDesc', {})})):
+            with self.subTest(index=index, raw=raw):
+                try:
+                    data = m(raw)
+                except TypeError:
+                    data = Storage.dumps_pickle(raw, 1)
+                self.assertCorrupt(Storage.loads_archive_index, data,
+                                   'iso-8859-1', index)
+        self.assertCorrupt(Storage.loads_archive_index, b'', 'us-ascii')
+
+    def test_articles_mailman_never_stored(self):
+        p = lambda v: Storage.dumps_pickle(v, 0)
+        for raw in ({b'msgid': b'x'},
+                    Storage.Instance('Mailman.UserDesc', 'UserDesc', {}),
+                    article_instance(msgid=Storage.Instance(
+                        'Mailman.UserDesc', 'UserDesc', {}))):
+            with self.subTest(raw=raw):
+                self.assertCorrupt(Storage.loads_article, p(raw), 'us-ascii')
+        # An article whose state is not a dict.
+        self.assertCorrupt(Storage.loads_article,
+                           b'(iMailman.Archiver.HyperArch\nArticle\np0\n'
+                           b'(lp1\nI1\nab.', 'us-ascii')
+        self.assertCorrupt(Storage.loads_article,
+                           b'cMailman.MailList\nMailList\n.', 'us-ascii')
+
+    def test_states_mailman_never_stored(self):
+        p = lambda v: Storage.dumps_pickle(v, 0)
+        for raw in ([b'x'], {1: b'x'}, {b'a': article_instance()}):
+            with self.subTest(raw=raw):
+                self.assertCorrupt(Storage.loads_pipermail_state, p(raw))
+
+
+class ArchiveDumpTest(StorageTestCase):
+    def test_article_written_as_python2_stores_it(self):
+        data = Storage.dumps_article(article_state(), 'iso-8859-1')
+        self.assertEqual(protocol_of(data), 0)
+        self.assertTypedEqual(Storage.loads_pickle(data),
+                              article_instance(**ARTICLE_RAW))
+        # Surrogate escapes are the bytes they stand for; a list without a
+        # name has None.
+        state = article_state(subject='Gr\udcfc\udcdfe', __listname=None)
+        raw = Storage.loads_pickle(Storage.dumps_article(state, 'us-ascii'))
+        self.assertEqual(raw.state['subject'], b'Gr\xfc\xdfe')
+        self.assertIsNone(raw.state['__listname'])
+
+    def test_articles_python2_could_not_store(self):
+        for state, exc in (
+                (article_state(subject='€'), ValueError),
+                (article_state(decoded={'subject': 'x\udcfc'}), ValueError),
+                (article_state(decoded=['x']), TypeError),
+                (article_state(prev=object()), TypeError),
+                ({1: 'x'}, TypeError),
+                ({'\xe9': 'x'}, TypeError),
+                ([], TypeError)):
+            with self.subTest(state=state):
+                self.assertRaises(exc, Storage.dumps_article, state,
+                                  'iso-8859-1')
+
+    def test_new_keys_written_as_2_1_39_stores_them(self):
+        db = {('j\xf6rg', '01', 'm\udce9@x'): 'm\udce9@x'}
+        raw = Storage.loads_marshal(Storage.dumps_archive_index(
+            db, 'iso-8859-1', 'author'))
+        self.assertTypedEqual(raw, {(u'j\xf6rg', b'01', b'm\xe9@x'):
+                                    b'm\xe9@x'})
+        raw = Storage.loads_marshal(Storage.dumps_archive_index(
+            {('01', 'm@x'): 'm@x'}, 'us-ascii', 'date'))
+        self.assertTypedEqual(raw, {(b'01', b'm@x'): b'm@x'})
+        raw = Storage.loads_marshal(Storage.dumps_archive_index(
+            {'m@x': b'pickle'}, 'us-ascii', 'article'))
+        self.assertTypedEqual(raw, {b'm@x': b'pickle'})
+
+    def test_byte_string_first_items(self):
+        # pipermail's keys of an article without decoded author or
+        # subject, which 2.1.39 stores as byte strings.
+        key = (Storage.ByteString(', '), '01', 'm@x')
+        raw = Storage.loads_marshal(Storage.dumps_archive_index(
+            {key: 'm@x'}, 'us-ascii', 'author'))
+        self.assertTypedEqual(raw, {(b', ', b'01', b'm@x'): b'm@x'})
+        self.assertEqual(Storage.archive_sort_key(key, 'us-ascii', 'author'),
+                         (', ', '01', 'm@x'))
+
+    def test_changed_values_of_read_keys_are_written_by_the_rules(self):
+        raw = {(u'j\xf6rg', b'01', b'm@x'): b'm@x'}
+        forms = Storage.ArchiveIndexForms()
+        db = Storage.loads_archive_index(Storage.dumps_marshal(raw),
+                                         'us-ascii', 'author', forms)
+        db[('j\xf6rg', '01', 'm@x')] = 'n@x'
+        db[('neu', '02', 'n@x')] = 'n@x'
+        self.assertTypedEqual(
+            Storage.loads_marshal(Storage.dumps_archive_index(
+                db, 'us-ascii', 'author', forms)),
+            {(u'j\xf6rg', b'01', b'm@x'): b'n@x',
+             (u'neu', b'02', b'n@x'): b'n@x'})
+
+    def test_indexes_python2_could_not_store(self):
+        for db, index, exc in (
+                ({('€', 'm@x'): 'm@x'}, 'date', ValueError),
+                ({('a\udcfc', '1', 'm@x'): 'm@x'}, 'subject', ValueError),
+                ({('a', 'm@x'): 'm@x'}, 'subject', TypeError),
+                ({'m@x': 'pickle'}, 'article', TypeError),
+                ({('a', 'm@x'): b'm@x'}, 'date', TypeError),
+                ({('a', 'm@x'): object()}, None, TypeError),
+                ([], 'date', TypeError)):
+            with self.subTest(db=db, index=index):
+                self.assertRaises(exc, Storage.dumps_archive_index, db,
+                                  'iso-8859-1', index)
+
+    def test_states_python2_could_not_store(self):
+        for state, exc in (({'a': '\xe9'}, ValueError),
+                           ({'a': object()}, TypeError),
+                           ({1: 'a'}, TypeError), ([], TypeError)):
+            with self.subTest(state=state):
+                self.assertRaises(exc, Storage.dumps_pipermail_state, state)
+
+
+ARCHIVE_PY2_HELPER = r'''
+import cPickle, json, marshal, pickle, sys, types
+
+class StubModule(types.ModuleType):
+    pass
+
+def stub(module, name):
+    parts = module.split('.')
+    for i in range(1, len(parts) + 1):
+        prefix = '.'.join(parts[:i])
+        if prefix not in sys.modules:
+            sys.modules[prefix] = StubModule(prefix)
+            if i > 1:
+                setattr(sys.modules['.'.join(parts[:i - 1])], parts[i - 1],
+                        sys.modules[prefix])
+    setattr(sys.modules[module], name,
+            types.ClassType(name, (), {'__module__': module}))
+
+def inst(module, name, state):
+    return types.InstanceType(getattr(sys.modules[module], name), state)
+
+def norm(v):
+    t = type(v)
+    if t is types.InstanceType:
+        return ('inst', v.__class__.__module__, v.__class__.__name__,
+                norm(v.__dict__))
+    if t is dict:
+        return ('dict', sorted((norm(k), norm(x)) for k, x in v.items()))
+    if t in (list, tuple):
+        return (t.__name__, [norm(x) for x in v])
+    if t is float:
+        return ('float', repr(v))
+    return (t.__name__, v)
+
+def load(kind, data, mod):
+    # an index (its articles loaded too), an article or a state
+    if kind in ('index', 'article index'):
+        d = marshal.loads(data)
+        if kind == 'article index':
+            d = dict((k, mod.loads(v)) for k, v in d.items())
+        return d
+    return mod.loads(data)
+
+def outcome(kind, path, mod, expected):
+    try:
+        got = norm(load(kind, open(path, 'rb').read(), mod))
+    except Exception, e:
+        return 'cannot load: %s: %s' % (e.__class__.__name__, e)
+    return got == expected and 'same' or repr(got)[:300]
+
+stub('Mailman.Archiver.HyperArch', 'Article')
+job = json.load(open(sys.argv[1]))
+result = {'pairs': [], 'cases': [], 'orders': []}
+for label, kind, orig, new in job['pairs']:
+    for mod in (cPickle, pickle):
+        expected = norm(load(kind, open(orig, 'rb').read(), mod))
+        result['pairs'].append([label, mod.__name__,
+                                outcome(kind, new, mod, expected)])
+for label, kind, src, path in job['cases']:
+    for mod in (cPickle, pickle):
+        result['cases'].append([label, mod.__name__,
+                                outcome(kind, path, mod, norm(eval(src)))])
+for label, path in job['orders']:
+    d = marshal.load(open(path, 'rb'))
+    result['orders'].append([label, [d[k] for k in sorted(d)]])
+json.dump(result, sys.stdout)
+'''
+
+
+def run_archive_python2(testcase, workdir, job):
+    """Run ARCHIVE_PY2_HELPER on job in workdir; return its result.
+
+    job has 'pairs' [(label, kind, original file, rewritten file)],
+    'cases' [(label, kind, Python 2 source of the value, file)] and
+    'orders' [(label, index file)]; kind is 'index', 'article index'
+    (its values loaded as pickles too), 'article' or 'state'.  Python 2
+    loads each file with cPickle and pickle and compares the values (for
+    'orders': gives the values in the order of its sorted keys)."""
+    jobfile = os.path.join(workdir, 'archive-job.json')
+    with open(jobfile, 'w') as fp:
+        json.dump(job, fp)
+    helper = os.path.join(workdir, 'archive-helper.py')
+    with open(helper, 'w') as fp:
+        fp.write(ARCHIVE_PY2_HELPER)
+    environ = dict(os.environ)
+    environ.pop('PYTHONPATH', None)
+    proc = subprocess.run([PYTHON2, '-E', '-s', helper, jobfile],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=environ, cwd=workdir, timeout=600)
+    if proc.returncode:
+        raise AssertionError('python2 failed:\n%s' % proc.stderr.decode())
+    return json.loads(proc.stdout.decode())
+
+
+def py2_key_order(db, charset, index, forms=None):
+    """The values of an index in the order of archive_sort_key()."""
+    return [db[k] for k in sorted(db, key=lambda k: Storage.archive_sort_key(
+        k, charset, index, forms))]
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class ArchivePython2Test(StorageTestCase):
+    """Python 2.7 loads what the port writes for the archives of the
+    snapshots (every index, every article, every pipermail.pck) as it
+    loads the originals, and what the rules write for new values as the
+    values 2.1.39 stores; and it sorts the keys of every index as
+    archive_sort_key() does.  (The Python 2 here is a narrow build:
+    unicode beyond U+FFFF, which it sorts by UTF-16 code units, is left
+    out of the comparison of orders.)"""
+
+    @classmethod
+    def setUpClass(cls):
+        StorageTestCase.setUpClass()
+        cls.dir = tempfile.mkdtemp()
+        try:
+            cls.prepare()
+        except BaseException:
+            shutil.rmtree(cls.dir)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir)
+
+    @classmethod
+    def write(cls, name, data):
+        path = os.path.join(cls.dir, name)
+        with open(path, 'wb') as fp:
+            fp.write(data)
+        return path
+
+    @classmethod
+    def prepare(cls):
+        job = {'pairs': [], 'cases': [], 'orders': []}
+        cls.orders = {}
+        for i, (label, kind, charset, index, data) in enumerate(
+                archive_fixtures()):
+            orig = cls.write('orig%d' % i, data)
+            if kind == 'state':
+                new = Storage.dumps_pipermail_state(
+                    Storage.loads_pipermail_state(data))
+            else:
+                forms = Storage.ArchiveIndexForms()
+                db = Storage.loads_archive_index(data, charset, index, forms)
+                if index == 'article':
+                    # Each article written again by the rules.
+                    kind = 'article index'
+                    db = {k: Storage.dumps_article(
+                        Storage.loads_article(v, charset), charset)
+                        for k, v in db.items()}
+                else:
+                    cls.orders[label] = py2_key_order(db, charset, index,
+                                                      forms)
+                    job['orders'].append((label, orig))
+                new = Storage.dumps_archive_index(db, charset, index, forms)
+            job['pairs'].append((label, kind, orig,
+                                 cls.write('new%d' % i, new)))
+        cls.npairs = len(job['pairs'])
+        # New values, written by the rules.
+        path = cls.write('article', Storage.dumps_article(article_state(),
+                                                          'iso-8859-1'))
+        job['cases'].append(('article', 'article',
+                             py2_source(article_instance(**ARTICLE_RAW)),
+                             path))
+        state = {'archives': ['2023-January'], 'sequence': 1,
+                 'basedir': '/var/arch/\udce9', 'update_TOC': 0,
+                 '_volre': {'year': '^(?P<year>[0-9]{4,4})$'}}
+        path = cls.write('state', Storage.dumps_pipermail_state(state))
+        job['cases'].append(('state', 'state', py2_source(
+            {b'archives': [b'2023-January'], b'sequence': 1,
+             b'basedir': b'/var/arch/\xe9', b'update_TOC': 0,
+             b'_volre': {b'year': b'^(?P<year>[0-9]{4,4})$'}}), path))
+        # No character beyond U+FFFF: /usr/bin/python2 is a narrow build,
+        # which sorts those by their UTF-16 code units, below U+E000 to
+        # U+FFFF; a wide build (as most installations ran) sorts by code
+        # point, as archive_sort_key() does.
+        names = ['zed', 'Zed', '\xe9mile', '\xc4rger', '中文',
+                 'Ａ', 'a b', '']
+        db = {(name, '0%d' % i, 'm%d@x' % i): 'm%d@x' % i
+              for i, name in enumerate(names)}
+        db[('\xe9mile', '00', 'm9@x')] = 'm9@x'
+        path = cls.write('author', Storage.dumps_archive_index(
+            db, 'iso-8859-1', 'author'))
+        job['cases'].append(('author', 'index', py2_source(
+            {(k[0], k[1].encode(), k[2].encode()): v.encode()
+             for k, v in db.items()}), path))
+        cls.orders['author'] = py2_key_order(db, 'iso-8859-1', 'author')
+        job['orders'].append(('author', path))
+        cls.result = run_archive_python2(cls, cls.dir, job)
+
+    def test_rewritten_fixtures_load_equal(self):
+        results = self.result['pairs']
+        self.assertEqual(self.npairs, 24 + 240)
+        self.assertEqual(len(results), 2 * self.npairs)
+        self.assertEqual([r for r in results if r[2] != 'same'], [])
+
+    def test_new_values_load_as_python2_values(self):
+        self.assertEqual(self.result['cases'],
+                         [[label, mod, 'same']
+                          for label in ('article', 'state', 'author')
+                          for mod in ('cPickle', 'pickle')])
+
+    def test_keys_sorted_as_python2_sorts_them(self):
+        self.assertEqual(len(self.result['orders']), 24 * 8 + 1)
+        for label, values in self.result['orders']:
+            with self.subTest(label):
+                self.assertEqual(values, self.orders[label])
