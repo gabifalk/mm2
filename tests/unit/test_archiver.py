@@ -15,12 +15,18 @@ from __future__ import print_function
 import errno
 import os
 import pickle
+import re
+import shutil
 import stat
+import tempfile
 import time
+import unittest
 
 from mmtest import env
 from unit.base import UnitTestCase
-from unit.test_pipermail import ArchiveTestCase, day, post
+from unit.test_pipermail import ArchiveTestCase, JOERG_MUELLER_B64, day, post
+from unit.test_storage import (PYTHON2, StorageTestCase, py2_source,
+                               run_archive_python2)
 
 
 class DumbBTreeTest(UnitTestCase):
@@ -159,6 +165,40 @@ class DumbBTreeTest(UnitTestCase):
         # unlocking twice is harmless
         tree.unlock()
 
+    def test_an_unreadable_file_is_set_aside(self):
+        # Started over, as Python 2 did with a truncated one, but kept.
+        for n, data in enumerate((b'{s\x05\x00\x00\x00ab', b'garbage')):
+            with open(self.path, 'wb') as fp:
+                fp.write(data)
+            tree = self.tree()
+            self.assertEqual(len(tree), 0)
+            tree['k'] = 'v'
+            tree.close()
+            bad = sorted(f for f in os.listdir(env.VAR)
+                         if f.startswith('btree.bad.'))
+            self.assertEqual(len(bad), n + 1)
+            with open(os.path.join(env.VAR, bad[-1]), 'rb') as fp:
+                self.assertEqual(fp.read(), data)
+            self.assertEqual(self.walk(self.tree()), [('k', 'v')])
+        log = open(os.path.join(env.VAR, 'logs', 'error')).read()
+        self.assertIn('archive file %s cannot be read' % self.path, log)
+        self.assertIn('moved to %s' % os.path.join(env.VAR, bad[0]), log)
+
+    def test_a_file_too_big_for_memory_is_set_aside(self):
+        tree = self.tree([('k', 'v')])
+        tree.close()
+        def loads(*args):
+            raise MemoryError
+        self.patch(self.HD.Storage, 'loads_archive_index', loads)
+        self.assertEqual(len(self.tree()), 0)
+        self.assertEqual(len([f for f in os.listdir(env.VAR)
+                              if f.startswith('btree.bad.')]), 1)
+        from Mailman.Logging.Syslog import syslog
+        syslog.close()
+        log = open(os.path.join(env.VAR, 'logs', 'error')).read()
+        self.assertIn('archive file %s cannot be read (MemoryError)'
+                      % self.path, log)
+
     def test_a_directory_in_the_way_is_an_error(self):
         os.mkdir(self.path)
         self.assertRaises(IOError, self.tree)
@@ -223,6 +263,41 @@ class HyperDatabaseTest(ArchiveTestCase):
         self.assertEqual(keys, ['m1@x', 'm2@x', 'm3@x'])
         db.clearIndex(arch, 'thread')
         self.assertEqual(db.first(arch, 'thread'), None)
+
+    def test_an_unreadable_article_is_set_aside(self):
+        # The archiver goes on without it, instead of failing on every
+        # message, and keeps its pickle.
+        arch = '2023-January'
+        self.archive([post(b'a@example.com', b'First', msgid=b'<m1@x>',
+                           date=day(15)),
+                      post(b'b@example.com', b'Second', msgid=b'<m2@x>',
+                           date=day(16))])
+        from Mailman.Archiver import HyperDatabase
+        dbdir = os.path.join(self.mlist.archive_dir(), 'database')
+        tree = HyperDatabase.DumbBTree(os.path.join(dbdir, arch + '-article'),
+                                       'us-ascii', 'article')
+        tree['m1@x'] = b'garbage'
+        tree.close()
+        self.archive([post(b'c@example.com', b'Re: Both', msgid=b'<m3@x>',
+                           date=day(17),
+                           extra=[b'References: <m1@x> <m2@x>'])])
+        db = self.database()
+        self.assertFalse(db.hasArticle(arch, 'm1@x'))
+        self.assertRaises(KeyError, db.getArticle, arch, 'm1@x')
+        self.assertEqual(db.getArticle(arch, 'm3@x').parentID, 'm2@x')
+        bad = [f for f in os.listdir(dbdir)
+               if f.startswith(arch + '-article.bad.')]
+        self.assertEqual(len(bad), 1)
+        with open(os.path.join(dbdir, bad[0]), 'rb') as fp:
+            self.assertEqual(fp.read(), b'garbage')
+        self.assertIn('archive article m1@x of %s cannot be read' % arch,
+                      self.error_log())
+        # The thread index holds the others, the reply under its parent.
+        thread = self.read(arch, 'thread.html')
+        self.assertNotIn(b'000000.html', thread)
+        self.assertIn(b'<LI><A HREF="000001.html">Second\n</A>', thread)
+        self.assertIn(b'<UL>\n<!--1 01673863200.1-01673949600.2- -->\n'
+                      b'<LI><A HREF="000002.html">Both\n</A>', thread)
 
     def test_clear_index_without_a_clear_method(self):
         # the loop over the keys, for an index object that cannot clear()
@@ -321,6 +396,48 @@ class PipermailTest(ArchiveTestCase):
         fresh = self.pipermail.T(base, reload=0,
                                  database=self.pipermail.Database())
         self.assertEqual(fresh.sequence, 0)
+
+    def test_unreadable_state_is_set_aside(self):
+        base = os.path.join(env.VAR, 'pm')
+        t = self.pipermail.T(base, database=self.pipermail.Database())
+        t.sequence = 42
+        t.close()
+        pck = os.path.join(base, 'pipermail.pck')
+        with open(pck, 'rb') as fp:
+            data = fp.read()
+        with open(pck, 'wb') as fp:
+            fp.write(data[:-5])
+        again = self.pipermail.T(base, database=self.pipermail.Database())
+        self.assertEqual(again.sequence, 0)
+        bad = [f for f in os.listdir(base)
+               if f.startswith('pipermail.pck.bad.')]
+        self.assertEqual(len(bad), 1)
+        with open(os.path.join(base, bad[0]), 'rb') as fp:
+            self.assertEqual(fp.read(), data[:-5])
+        self.assertIn('archive file %s cannot be read' % pck,
+                      self.error_log())
+
+    def test_no_pickle_module_and_no_bsddb_database(self):
+        # The archive's data is read and written by Mailman.Storage only;
+        # the database on Python 2's bsddb module was never used.
+        self.assertFalse(hasattr(self.pipermail, 'pickle'))
+        self.assertFalse(hasattr(self.pipermail, 'BSDDBdatabase'))
+
+    def test_state_too_big_for_memory_is_set_aside(self):
+        base = os.path.join(env.VAR, 'pm')
+        t = self.pipermail.T(base, database=self.pipermail.Database())
+        t.sequence = 42
+        t.close()
+        def loads(data):
+            raise MemoryError
+        self.patch(self.pipermail.Storage, 'loads_pipermail_state', loads)
+        again = self.pipermail.T(base, database=self.pipermail.Database())
+        self.assertEqual(again.sequence, 0)
+        self.assertEqual(len([f for f in os.listdir(base)
+                              if f.startswith('pipermail.pck.bad.')]), 1)
+        self.assertIn('archive file %s cannot be read'
+                      % os.path.join(base, 'pipermail.pck'),
+                      self.error_log())
 
     def test_formatter_base_dir_under_a_file(self):
         path = os.path.join(env.VAR, 'file')
@@ -421,14 +538,14 @@ class HyperArchTest(ArchiveTestCase):
         return tmpl
 
     def test_quick_maketext_retries_with_a_text_template(self):
-        # A byte string template with 8-bit characters and a text value:
-        # interpolating fails, so the template is decoded and the result
-        # is converted back to the language's charset.
+        # A template with 8-bit characters and a text value: the template
+        # is read as text in the language's charset, and the result holds
+        # only characters of that charset.
         self.speak('de')
         self.list_template('de', b'Gr\xfc\xdfe %(archive)s')
         text = self.HyperArch.quick_maketext(
             'archtocentry.html', {'archive': u'J\xf6rg'}, mlist=self.mlist)
-        self.assertEqual(text, b'Gr\xfc\xdfe J\xf6rg')
+        self.assertEqual(text, u'Gr\xfc\xdfe J\xf6rg')
 
     def test_broken_template_is_logged(self):
         tmpl = self.list_template('en', b'%(archive)d items')
@@ -588,8 +705,8 @@ class HyperArchTest(ArchiveTestCase):
                                     '2023-January.txt.gz'))
         text = fp.read()
         fp.close()
-        self.assertEqual(text.count('\nSubject: '), 2)
-        self.assertTrue(text.index('One') < text.index('Two'))
+        self.assertEqual(text.count(b'\nSubject: '), 2)
+        self.assertTrue(text.index(b'One') < text.index(b'Two'))
         toc = self.read('index.html')
         self.assertIn(b'<A href="2023-January.txt.gz">[ Gzip\'d Text', toc)
         self.assertNotIn('2023-January.txt', os.listdir(
@@ -818,3 +935,229 @@ class ArchiverSettingsTest(ArchiveTestCase):
         Archiver.makelink('/x', os.path.join(env.VAR, 'l'))
         Archiver.breaklink(os.path.join(env.VAR, 'l'))
         Archiver.breaklink(os.path.join(env.VAR, 'l'))
+
+
+SNAPSHOTS = ('2.1.3', '2.1.5', '2.1.9', '2.1.14', '2.1.20', '2.1.29',
+             '2.1.33', '2.1.39')
+# The language of the lists of the snapshots with archives.
+SNAPSHOT_LANGUAGES = {'priv': 'en', 'rich': 'de', 'russian': 'ru'}
+
+
+class Python2ArchiveTest(ArchiveTestCase):
+    """The archives that Mailman 2.1 wrote on Python 2 (those of the
+    upgrade snapshots, tests/fixtures/upgrade) are read and continued."""
+
+    def unpack(self, release, listname):
+        """Make the list listname and put the snapshot's archive of it
+        in its place; return the archive's state (pipermail.pck)."""
+        import tarfile
+        from Mailman import Storage
+        self.mlist = self.reopen_list(self.make_list(listname))
+        self.speak(SNAPSHOT_LANGUAGES[listname])
+        prefix = 'archives/private/%s/' % listname
+        path = os.path.join(env.SRC, 'tests', 'fixtures', 'upgrade',
+                            release + '.tar.gz')
+        base = self.mlist.archive_dir()
+        with tarfile.open(path, 'r:gz') as tar:
+            for member in tar.getmembers():
+                if not member.name.startswith(prefix) or not member.isfile():
+                    continue
+                dest = os.path.join(base, member.name[len(prefix):])
+                if not os.path.isdir(os.path.dirname(dest)):
+                    os.makedirs(os.path.dirname(dest))
+                with open(dest, 'wb') as fp:
+                    fp.write(tar.extractfile(member).read())
+        with open(os.path.join(base, 'pipermail.pck'), 'rb') as fp:
+            return Storage.loads_pipermail_state(fp.read())
+
+    def walk(self, db, archive, index):
+        found = [db.first(archive, index)]
+        while found[-1] is not None:
+            found.append(db.next(archive, index))
+        return found[:-1]
+
+    def test_snapshot_archives_are_read(self):
+        from Mailman.Archiver import HyperDatabase
+        for release in SNAPSHOTS:
+            for listname in sorted(SNAPSHOT_LANGUAGES):
+                with self.subTest(release=release, listname=listname):
+                    # A fresh var/ for each.
+                    self.tearDown()
+                    self.setUp()
+                    state = self.unpack(release, listname)
+                    self.assertEqual(sorted(state['archives']),
+                                     ['2004-April', '2004-March'])
+                    db = HyperDatabase.HyperDatabase(
+                        self.mlist.archive_dir(), self.mlist)
+                    try:
+                        for archive in state['archives']:
+                            msgids = self.walk(db, archive, 'date')
+                            self.assertEqual(len(msgids),
+                                             db.numArticles(archive))
+                            for index in ('author', 'subject', 'thread'):
+                                self.assertEqual(
+                                    sorted(self.walk(db, archive, index)),
+                                    sorted(msgids))
+                            for msgid in msgids:
+                                art = db.getArticle(archive, msgid)
+                                self.assertEqual(art.msgid, msgid)
+                                self.assertEqual(
+                                    art._mlist.internal_name(), listname)
+                                self.assertIsInstance(art.decoded, dict)
+                    finally:
+                        db.close()
+                    self.assertFalse(os.path.exists(os.path.join(
+                        env.VAR, 'logs', 'error')))
+
+    def test_snapshot_archives_are_continued(self):
+        # A reply to the first article of April, archived next to the
+        # articles Python 2 archived: the pages of the volume list them
+        # all, the reply under its parent.
+        from Mailman.Archiver import HyperDatabase
+        for release in SNAPSHOTS:
+            for listname in sorted(SNAPSHOT_LANGUAGES):
+                with self.subTest(release=release, listname=listname):
+                    # A fresh var/ for each.
+                    self.tearDown()
+                    self.setUp()
+                    state = self.unpack(release, listname)
+                    db = HyperDatabase.HyperDatabase(
+                        self.mlist.archive_dir(), self.mlist)
+                    try:
+                        old = self.walk(db, '2004-April', 'date')
+                        parent = old[0]
+                    finally:
+                        db.close()
+                    self.archive([post(
+                        b'new@example.com', b'Re: continued',
+                        msgid=b'<new-%s@x>' % listname.encode(),
+                        date=b'Fri, 30 Apr 2004 12:00:00 +0000',
+                        extra=[b'In-Reply-To: <%s>' % parent.encode()])],
+                        lang=SNAPSHOT_LANGUAGES[listname])
+                    page = self.read('2004-April', 'date.html')
+                    # (The Russian template has no line breaks.)
+                    entries = re.findall(br'<LI><A HREF="(\d+\.html)"', page)
+                    self.assertEqual(len(entries), len(old) + 1)
+                    new = '%06d.html' % state['sequence']
+                    self.assertEqual(entries[-1], new.encode())
+                    thread = self.read('2004-April', 'thread.html')
+                    self.assertIn(b'<UL>\n<!--1 ', thread)
+                    self.assertTrue(os.path.exists(os.path.join(
+                        self.mlist.archive_dir(), '2004-April', new)))
+                    db = HyperDatabase.HyperDatabase(
+                        self.mlist.archive_dir(), self.mlist)
+                    try:
+                        art = db.getArticle('2004-April',
+                                            'new-%s@x' % listname)
+                        self.assertEqual(art.parentID, parent)
+                        self.assertEqual(
+                            len(self.walk(db, '2004-April', 'thread')),
+                            len(old) + 1)
+                    finally:
+                        db.close()
+
+
+@unittest.skipUnless(os.path.exists(PYTHON2), 'no %s' % PYTHON2)
+class WrittenArchivePython2Test(ArchiveTestCase):
+    """Python 2.7 loads the archive databases that the port writes as
+    the values 2.1.39 stores (an article of a German list checked value
+    by value), and sorts the keys of every index the port wrote, of a
+    new archive and of one Python 2 began, as the port iterates them."""
+
+    def setUp(self):
+        ArchiveTestCase.setUp(self)
+        # Binds the module Storage that py2_source() uses.
+        StorageTestCase.setUpClass()
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def indexes(self, base, label):
+        """[(label, path, DumbBTree order of its values)] of every index
+        of the archive."""
+        from Mailman.Archiver import HyperDatabase
+        from Mailman import Utils
+        charset = Utils.GetCharSet(self.mlist.preferred_language)
+        out = []
+        dbdir = os.path.join(base, 'database')
+        for name in sorted(os.listdir(dbdir)):
+            if name.endswith('.lock'):
+                continue
+            index = name.rsplit('-', 1)[1]
+            tree = HyperDatabase.DumbBTree(os.path.join(dbdir, name),
+                                           charset, index)
+            values = []
+            try:
+                item = tree.first()
+                while True:
+                    values.append(item[0] if index == 'article' else item[1])
+                    item = tree.next()
+            except KeyError:
+                pass
+            finally:
+                tree.unlock()
+            copy = os.path.join(self.dir, '%s-%s' % (label, name))
+            shutil.copy(os.path.join(dbdir, name), copy)
+            out.append((name, copy, values))
+        return out
+
+    def test_archives_written_by_the_port(self):
+        self.archive([
+            post(JOERG_MUELLER_B64 + b' <a@example.com>', b'Gr\xfc\xdfe',
+                 body=b'J\xf6rg\n', msgid=b'<1@x>', date=day(15),
+                 ctype=b'text/plain; charset=iso-8859-1', cte=b'8bit'),
+            post(b'b@example.com', b'Re: Gr\xfc\xdfe', msgid=b'<2@x>',
+                 date=day(16), extra=[b'In-Reply-To: <1@x>'])], lang='de')
+        job = {'pairs': [], 'cases': [], 'orders': []}
+        orders = {}
+        for name, path, values in self.indexes(self.mlist.archive_dir(),
+                                               'new'):
+            orders['new ' + name] = values
+            job['orders'].append(('new ' + name, path))
+        path = os.path.join(self.dir, 'article')
+        db = os.path.join(self.mlist.archive_dir(), 'database',
+                          '2023-January-article')
+        from Mailman import Storage
+        with open(db, 'rb') as fp:
+            raw = Storage.loads_marshal(fp.read())
+        with open(path, 'wb') as fp:
+            fp.write(raw[b'1@x'])
+        job['cases'].append(('article', 'article', py2_source(
+            Storage.Instance('Mailman.Archiver.HyperArch', 'Article',
+                             ARTICLE_1)), path))
+        # An archive of 2.1.39 continued.
+        Python2ArchiveTest.unpack(self, '2.1.39', 'rich')
+        self.archive([post(b'new@example.com', b'Re: continued',
+                           msgid=b'<new@x>',
+                           date=b'Fri, 30 Apr 2004 12:00:00 +0000')],
+                     lang='de')
+        for name, path, values in self.indexes(self.mlist.archive_dir(),
+                                               'rich'):
+            orders['rich ' + name] = values
+            job['orders'].append(('rich ' + name, path))
+        result = run_archive_python2(self, self.dir, job)
+        self.assertEqual(result['cases'], [['article', 'cPickle', 'same'],
+                                           ['article', 'pickle', 'same']])
+        self.assertEqual(len(result['orders']), 5 + 10)
+        for label, values in result['orders']:
+            with self.subTest(label):
+                self.assertEqual(values, orders[label])
+
+
+# What 2.1.39 stores for the first article of
+# test_archives_written_by_the_port: the raw headers, the address
+# obscured, the decoded headers unicode, everything else byte strings.
+ARTICLE_1 = {
+    '__listname': b'u', '_lang': b'de', 'sequence': 0,
+    'subject': b'Gr\xfc\xdfe',
+    'author': b'=?utf-8?b?SsO2cmcgTcO8bGxlcg==?=',
+    'email': b'a at example.com', 'msgid': b'1@x',
+    '_message_id': b'<1@x>', '_in_reply_to': None, '_references': None,
+    'in_reply_to': b'', 'references': [], 'parentID': None,
+    'threadKey': b'01673776800.0-', 'date': b'01673776800',
+    'datestr': b'Sun, 15 Jan 2023 10:00:00 +0000',
+    'fromdate': b'Sun Jan 15 10:00:00 2023', 'filename': b'000000.html',
+    '_last_article_time': 1673776800, 'headers': {}, 'body': [],
+    'ctype': b'text/plain; charset=iso-8859-1', 'cenc': b'8bit',
+    'decoded': {b'author': 'J\xf6rg M\xfcller', b'email': 'a at example.com',
+                b'subject': 'Gr\xfc\xdfe', b'stripped': 'Gr\xfc\xdfe'},
+}

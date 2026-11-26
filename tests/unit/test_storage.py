@@ -5487,7 +5487,9 @@ for label, kind, src, path in job['cases']:
                                 outcome(kind, path, mod, norm(eval(src)))])
 for label, path in job['orders']:
     d = marshal.load(open(path, 'rb'))
-    result['orders'].append([label, [d[k] for k in sorted(d)]])
+    # the msgids: the values, or the keys of an article index
+    result['orders'].append([label, [label.endswith('-article') and k
+                                     or d[k] for k in sorted(d)]])
 json.dump(result, sys.stdout)
 '''
 
@@ -5500,7 +5502,8 @@ def run_archive_python2(testcase, workdir, job):
     'orders' [(label, index file)]; kind is 'index', 'article index'
     (its values loaded as pickles too), 'article' or 'state'.  Python 2
     loads each file with cPickle and pickle and compares the values (for
-    'orders': gives the values in the order of its sorted keys)."""
+    'orders': gives the values in the order of its sorted keys, the keys
+    if the label ends with '-article')."""
     jobfile = os.path.join(workdir, 'archive-job.json')
     with open(jobfile, 'w') as fp:
         json.dump(job, fp)
